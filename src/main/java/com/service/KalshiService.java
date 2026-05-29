@@ -1,21 +1,22 @@
 package com.service;
 
 import com.model.kalshi.*;
-import com.util.KalshiSigner;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.*;
 import org.springframework.stereotype.Service;
-import org.springframework.web.client.RestTemplate;
+import org.springframework.web.reactive.function.client.WebClient;
 
-import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.List;
 import java.util.Locale;
 
 @Service
 public class KalshiService {
-    private final RestTemplate restTemplate = new RestTemplate();
 
-    private final KalshiSigner kalshiSigner;
+    private final WebClient kalshiWebClient;
 
     @Value("${betting.baseurl}")
     private String bettingBaseUrl;
@@ -29,90 +30,81 @@ public class KalshiService {
     @Value("${betting.accessKey}")
     private String apiKeyId;
 
-    public KalshiService(KalshiSigner kalshiSigner) {
-        this.kalshiSigner = kalshiSigner;
+    public KalshiService(@Qualifier("kalshiWebClient") WebClient kalshiWebClient) {
+        this.kalshiWebClient = kalshiWebClient;
     }
 
-    private HttpHeaders buildAuthHeaders(String method, String path) throws Exception {
-        KalshiAuthHeader auth = kalshiSigner.generateAuthHeader(apiKeyId, method, path);
-
-        HttpHeaders headers = new HttpHeaders();
-        headers.set("KALSHI-ACCESS-KEY",       auth.getKALSHI_ACCESS_KEY());
-        headers.set("KALSHI-ACCESS-SIGNATURE", auth.getKALSHI_ACCESS_SIGNATURE());
-        headers.set("KALSHI-ACCESS-TIMESTAMP", auth.getKALSHI_ACCESS_TIMESTAMP());
-        headers.setContentType(MediaType.APPLICATION_JSON);
-        return headers;
-    }
     public GetEventResponse getBTCEvent(String eventTicker) {
-        String url =
-                bettingBaseUrl + bettingGetEvent+ eventTicker;
-
-        ResponseEntity<GetEventResponse> response =
-                restTemplate.exchange(
-                        url,
-                        HttpMethod.GET,
-                        new HttpEntity<>(new HttpHeaders()),
-                        GetEventResponse.class
-                );
-
-        GetEventResponse body = response.getBody();
-
-        if (body == null ||
-                body.getEvent() == null) {
-
-            return null;
-        }
-
-        return new GetEventResponse();
+        return kalshiWebClient.get()
+                .uri(bettingGetEvent + eventTicker)
+                .retrieve()
+                .onStatus(HttpStatusCode::is4xxClientError,
+                        res -> res.bodyToMono(String.class)
+                                .map(body -> new RuntimeException("Kalshi 4xx: " + body)))
+                .onStatus(HttpStatusCode::is5xxServerError,
+                        res -> res.bodyToMono(String.class)
+                                .map(body -> new RuntimeException("Kalshi 5xx: " + body)))
+                .bodyToMono(GetEventResponse.class)
+                .block();
     }
 
-    public String fifteenMinBetFormat(
-            LocalDateTime dateTime,
-            double strikePrice
-    ) {
+    public String latestBtc15MinEventTicker() {
+        // Kalshi uses US Eastern Time
+        ZonedDateTime nowET = ZonedDateTime.now(ZoneId.of("America/New_York"));
 
-        DateTimeFormatter formatter =
-                DateTimeFormatter.ofPattern("ddMMMyy'H'HH")
-                        .withLocale(Locale.ENGLISH);
+        // Round DOWN to the nearest 15-minute window
+        int minute = nowET.getMinute();
+        int roundedMinute = (minute / 15) * 15;
 
-        String formattedDate =
-                dateTime.format(formatter).toUpperCase();
+        ZonedDateTime windowStart = nowET
+                .withMinute(roundedMinute)
+                .withSecond(0)
+                .withNano(0);
 
-        return String.format(
-                "KXBTCD-%s-T%.0f",
-                formattedDate,
-                strikePrice
-        );
+        // Format: KXBTC15M-26MAY281345
+        DateTimeFormatter formatter = DateTimeFormatter
+                .ofPattern("yyMMMddHHmm")
+                .withLocale(Locale.ENGLISH);
+
+        String formattedDate = windowStart.format(formatter).toUpperCase();
+
+        return String.format("KXBTC15M-%s", formattedDate);
+    }
+
+    public List<Market> getLastTenBtc15MinResults() {
+        return kalshiWebClient.get()
+                .uri(uriBuilder -> uriBuilder
+                        .path("/markets")
+                        .queryParam("series_ticker", "KXBTC15M")
+                        .queryParam("status", "settled")
+                        .queryParam("limit", 10)
+                        .build())
+                .retrieve()
+                .bodyToMono(GetMarketsResponse.class)
+                .map(GetMarketsResponse::getMarkets)
+                .block();
+    }
+
+    public Order getEventOrder(String orderId) {
+        return kalshiWebClient.get()
+                .uri("/portfolio/orders/{orderId}", orderId)
+                .retrieve()
+                .bodyToMono(GetOrderResponse.class)
+                .map(GetOrderResponse::getOrder)
+                .block();
     }
 
 
-    public boolean getOdds(){
-
-        return false;
-    }
-
-    public boolean getMultiplier(){
-        return false;
-    }
-
-    public Order getEventOrder(){
-
-        return new Order();
-    }
-
-
-    public Order createOrder(CreateOrderRequest orderRequest) throws Exception {
-        String url = bettingBaseUrl + createOrderPath;
-
-        ResponseEntity<CreateOrderResponse> response = restTemplate.exchange(
-                url,
-                HttpMethod.POST,
-                new HttpEntity<>(orderRequest, buildAuthHeaders("POST", createOrderPath)),
-                CreateOrderResponse.class
-        );
-
-        CreateOrderResponse body = response.getBody();
-        if (body == null || body.getOrder() == null) return null;
-        return body.getOrder();
+    public Order createOrder(CreateOrderRequest orderRequest) {
+        return kalshiWebClient.post()
+                .uri(createOrderPath)
+                .bodyValue(orderRequest)
+                .retrieve()
+                .onStatus(HttpStatusCode::is4xxClientError,
+                        res -> res.bodyToMono(String.class)
+                                .map(body -> new RuntimeException("Order failed 4xx: " + body)))
+                .bodyToMono(CreateOrderResponse.class)
+                .map(CreateOrderResponse::getOrder)
+                .block();
     }
 }
