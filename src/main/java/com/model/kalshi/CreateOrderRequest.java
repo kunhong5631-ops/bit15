@@ -2,7 +2,11 @@ package com.model.kalshi;
 
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import lombok.Getter;
+import lombok.Setter;
 
+@Getter
+@Setter
 public class CreateOrderRequest {
 
     @JsonProperty("ticker")
@@ -47,19 +51,10 @@ public class CreateOrderRequest {
     @JsonProperty("self_trade_prevention_type")
     private String selfTradePreventionType;     // "taker_at_cross" | "maker"
 
-    // Fluent builder setters
-    public CreateOrderRequest ticker(String ticker)                          { this.ticker = ticker;                             return this; }
-    public CreateOrderRequest side(String side)                              { this.side = side;                                 return this; }
-    public CreateOrderRequest action(String action)                          { this.action = action;                             return this; }
-    public CreateOrderRequest clientOrderId(String id)                       { this.clientOrderId = id;                          return this; }
-    public CreateOrderRequest count(int count)                               { this.count = count;                               return this; }
-    public CreateOrderRequest yesPrice(int yesPrice)                        { this.yesPrice = yesPrice;                         return this; }
-    public CreateOrderRequest noPrice(int noPrice)                          { this.noPrice = noPrice;                           return this; }
-    public CreateOrderRequest timeInForce(String timeInForce)               { this.timeInForce = timeInForce;                   return this; }
-    public CreateOrderRequest expirationTs(long expirationTs)               { this.expirationTs = expirationTs;                 return this; }
-    public CreateOrderRequest buyMaxCost(int buyMaxCost)                    { this.buyMaxCost = buyMaxCost;                     return this; }
-    public CreateOrderRequest postOnly(boolean postOnly)                    { this.postOnly = postOnly;                         return this; }
-    public CreateOrderRequest reduceOnly(boolean reduceOnly)                { this.reduceOnly = reduceOnly;                     return this; }
-    public CreateOrderRequest cancelOrderOnPause(boolean v)                 { this.cancelOrderOnPause = v;                      return this; }
-    public CreateOrderRequest selfTradePreventionType(String type)          { this.selfTradePreventionType = type;              return this; }
+
+    public CreateOrderRequest(String ticker, String side, String action) {
+        this.ticker = ticker;
+        this.side = side;
+        this.action = action;
+    }
 }

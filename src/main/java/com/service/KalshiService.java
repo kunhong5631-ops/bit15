@@ -49,28 +49,31 @@ public class KalshiService {
     }
 
     public String latestBtc15MinEventTicker() {
-        // Kalshi uses US Eastern Time
         ZonedDateTime nowET = ZonedDateTime.now(ZoneId.of("America/New_York"));
 
-        // Round DOWN to the nearest 15-minute window
         int minute = nowET.getMinute();
-        int roundedMinute = (minute / 15) * 15;
+        int nextMinute = ((minute / 15) + 1) * 15;
 
-        ZonedDateTime windowStart = nowET
-                .withMinute(roundedMinute)
-                .withSecond(0)
-                .withNano(0);
+        ZonedDateTime target;
 
-        // Format: KXBTC15M-26MAY281345
-        DateTimeFormatter formatter = DateTimeFormatter
-                .ofPattern("yyMMMddHHmm")
-                .withLocale(Locale.ENGLISH);
+        if (nextMinute == 60) {
+            target = nowET.plusHours(1)
+                    .withMinute(0)
+                    .withSecond(0)
+                    .withNano(0);
+        } else {
+            target = nowET.withMinute(nextMinute)
+                    .withSecond(0)
+                    .withNano(0);
+        }
 
-        String formattedDate = windowStart.format(formatter).toUpperCase();
+        String formattedDate = target.format(
+                        DateTimeFormatter.ofPattern("yyMMMddHHmm")
+                                .withLocale(Locale.ENGLISH))
+                .toUpperCase();
 
-        return String.format("KXBTC15M-%s", formattedDate);
+        return "KXBTC15M-" + formattedDate;
     }
-
     public List<Market> getLastTenBtc15MinResults() {
         return kalshiWebClient.get()
                 .uri(uriBuilder -> uriBuilder
