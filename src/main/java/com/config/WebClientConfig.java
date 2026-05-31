@@ -22,11 +22,19 @@ import java.time.Duration;
 @Configuration
 public class WebClientConfig {
 
-    @Value("${api.baseurl}")
-    private String cmcBaseUrl;
-
-    @Value("${api.key}")
+    @Value("${api.coinMarketCapUrl}")
+    private String coinMarketCapUrl;
+    @Value("${api.coinMarketCapUrlKey}")
     private String cmcApiKey;
+
+    @Value("${api.coinBaseUrl}")
+    private String coinBaseUrl;
+
+    @Value("${api.krakenUrl}")
+    private String krakenUrl;
+
+    @Value("${api.bitStampUrl}")
+    private String bitStampUrl;
 
     @Value("${betting.baseurl}")
     private String baseUrl;
@@ -43,8 +51,29 @@ public class WebClientConfig {
     @Bean("cmcWebClient")
     public WebClient cmcWebClient() {
         return WebClient.builder()
-                .baseUrl(cmcBaseUrl)
+                .baseUrl(coinMarketCapUrl)
                 .defaultHeader("X-CMC_PRO_API_KEY", cmcApiKey)
+                .build();
+    }
+    @Bean("coinBaseWebClient")
+    public WebClient coinbaseWebClient() {
+        return WebClient.builder()
+                .baseUrl(coinBaseUrl)
+                .defaultHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                .build();
+    }
+    @Bean("krakenWebClient")
+    public WebClient krakenWebClient() {
+        return WebClient.builder()
+                .baseUrl(krakenUrl)
+                .defaultHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                .build();
+    }
+    @Bean("bitStampWebClient")
+    public WebClient bitstampWebClient() {
+        return WebClient.builder()
+                .baseUrl(bitStampUrl)
+                .defaultHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
                 .build();
     }
 
