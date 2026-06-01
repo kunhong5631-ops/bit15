@@ -97,7 +97,6 @@ public class ApplyStrat {
     @Scheduled(cron = "${schedule.cron.yolo.2}", zone = "${schedule.timezone}")
     @Scheduled(cron = "${schedule.cron.yolo.3}", zone = "${schedule.timezone}")
     @Scheduled(cron = "${schedule.cron.yolo.4}", zone = "${schedule.timezone}")
-    @Scheduled(cron = "${schedule.cron.yolo.5}", zone = "${schedule.timezone}")
     public void runYolo() {
         currentMarket = fetchCurrentMarket(); // fetch fresh market
         if (currentMarket == null) {
@@ -225,8 +224,13 @@ public class ApplyStrat {
         }else{
             createOrderRequest.setNoPrice(price);
         }
-        log.info("BUY {} on {} for {} contract per {}", side, market.getTicker(), count, price);
         currentOrder = kalshiService.createOrder(createOrderRequest);
+        if(side.equals("yes")){
+            log.info("Bought {} on {} for {} per {}", currentOrder.getOutcomeSide(), currentOrder.getTicker(), currentOrder.getFillCountFp(), currentOrder.getYesPriceDollars());
+        } else{
+            log.info("Bought {} on {} for {} per {}", currentOrder.getOutcomeSide(), currentOrder.getTicker(), currentOrder.getFillCountFp(), currentOrder.getNoPriceDollars());
+        }
+
     }
 
 //    private void sell(Market market, String side) {
