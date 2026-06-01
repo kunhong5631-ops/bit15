@@ -1,9 +1,12 @@
 package com.model.kalshi;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import lombok.ToString;
+
 import java.time.OffsetDateTime;
 import java.util.Map;
 
+@ToString
 @JsonIgnoreProperties(ignoreUnknown = true)
 public class Market {
 

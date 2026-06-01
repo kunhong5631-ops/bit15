@@ -1,6 +1,7 @@
 package com.service;
 
 import com.model.kalshi.*;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.*;
@@ -18,17 +19,11 @@ public class KalshiService {
 
     private final WebClient kalshiWebClient;
 
-    @Value("${betting.baseurl}")
-    private String bettingBaseUrl;
-
     @Value("${betting.getEvent}")
     private String bettingGetEvent;
 
     @Value("${betting.createOrder}")
     private String createOrderPath;
-
-    @Value("${betting.accessKey}")
-    private String apiKeyId;
 
     public KalshiService(@Qualifier("kalshiWebClient") WebClient kalshiWebClient) {
         this.kalshiWebClient = kalshiWebClient;
@@ -36,7 +31,7 @@ public class KalshiService {
 
     public GetEventResponse getBTCEvent(String eventTicker) {
         return kalshiWebClient.get()
-                .uri(bettingGetEvent + eventTicker)
+                .uri(bettingGetEvent+ eventTicker)
                 .retrieve()
                 .onStatus(HttpStatusCode::is4xxClientError,
                         res -> res.bodyToMono(String.class)

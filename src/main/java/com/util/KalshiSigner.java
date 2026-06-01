@@ -1,5 +1,6 @@
 package com.util;
 
+import org.bouncycastle.jce.provider.BouncyCastleProvider;
 import org.bouncycastle.openssl.PEMKeyPair;
 import org.bouncycastle.openssl.PEMParser;
 import org.bouncycastle.openssl.jcajce.JcaPEMKeyConverter;
@@ -10,43 +11,55 @@ import com.model.kalshi.KalshiAuthHeader;
 import jakarta.annotation.PostConstruct;
 import java.io.FileReader;
 import java.security.PrivateKey;
+import java.security.Security;
 import java.security.Signature;
 import java.util.Base64;
 
 @Component
 public class KalshiSigner {
 
-    @Value("${betting.privateKeyPath}")
-    private String privateKeyPath;
+//    @Value("${betting.privateKeyPath}")
+//    private String privateKeyPath;
+
+    @Value("${betting.demoPrivateKeyPath}")
+    private String bettingDemoPrivateKeyPath;
 
     private PrivateKey privateKey;
 
     @PostConstruct
     public void init() throws Exception {
-        // Load .pem private key file
-        PEMParser pemParser = new PEMParser(new FileReader(privateKeyPath));
-        JcaPEMKeyConverter converter = new JcaPEMKeyConverter();
+        // Register BouncyCastle as a security provider
+        Security.addProvider(new BouncyCastleProvider());
+
+        PEMParser pemParser = new PEMParser(new FileReader(bettingDemoPrivateKeyPath));
+        JcaPEMKeyConverter converter = new JcaPEMKeyConverter().setProvider("BC");
         Object obj = pemParser.readObject();
         pemParser.close();
 
         if (obj instanceof PEMKeyPair) {
             privateKey = converter.getKeyPair((PEMKeyPair) obj).getPrivate();
+        } else if (obj instanceof org.bouncycastle.asn1.pkcs.PrivateKeyInfo) {
+            privateKey = converter.getPrivateKey((org.bouncycastle.asn1.pkcs.PrivateKeyInfo) obj);
         } else {
-            throw new RuntimeException("Could not load private key from: " + privateKeyPath);
+            throw new RuntimeException("Could not load private key from: " + bettingDemoPrivateKeyPath);
         }
     }
 
     public String sign(String timestamp, String method, String path) throws Exception {
-        // Strip query params from path
         String cleanPath = path.split("\\?")[0];
-
-        // Concatenate: timestamp + METHOD + path
         String message = timestamp + method + cleanPath;
 
-        // Sign with RSA-PSS SHA256
-        Signature signer = Signature.getInstance("SHA256withRSA/PSS");
+        Signature signer = Signature.getInstance("SHA256withRSA/PSS", "BC"); // <-- specify BC provider
+        signer.setParameter(new java.security.spec.PSSParameterSpec(
+                "SHA-256",
+                "MGF1",
+                new java.security.spec.MGF1ParameterSpec("SHA-256"),
+                32,
+                1
+        ));
+
         signer.initSign(privateKey);
-        signer.update(message.getBytes());
+        signer.update(message.getBytes(java.nio.charset.StandardCharsets.UTF_8));
 
         return Base64.getEncoder().encodeToString(signer.sign());
     }

@@ -4,6 +4,7 @@ import com.util.KalshiSigner;
 import io.netty.channel.ChannelOption;
 import io.netty.handler.timeout.ReadTimeoutHandler;
 import io.netty.handler.timeout.WriteTimeoutHandler;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -19,6 +20,7 @@ import reactor.netty.resources.ConnectionProvider;
 
 import java.time.Duration;
 
+@Slf4j
 @Configuration
 public class WebClientConfig {
 
@@ -36,11 +38,18 @@ public class WebClientConfig {
     @Value("${api.bitStampUrl}")
     private String bitStampUrl;
 
-    @Value("${betting.baseurl}")
-    private String baseUrl;
+//    @Value("${betting.baseurl}")
+//    private String baseUrl;
 
-    @Value("${betting.accessKey}")
-    private String apiKeyId;
+    @Value("${betting.demoBaseUrl}")
+    private String demoBaseUrl;
+
+//    @Value("${betting.accessKey}")
+//    private String apiKeyId;
+
+    @Value("${betting.demoAccessKey}")
+    private String demoAccessKey;
+
 
     private final KalshiSigner kalshiSigner;
 
@@ -95,7 +104,7 @@ public class WebClientConfig {
                 );
 
         return WebClient.builder()
-                .baseUrl(baseUrl)
+                .baseUrl(demoBaseUrl)
                 .clientConnector(new ReactorClientHttpConnector(httpClient))
                 .defaultHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
                 .filter(kalshiSigningFilter())
@@ -110,13 +119,15 @@ public class WebClientConfig {
                 String method = request.method().name();
                 String path   = request.url().getPath();
 
-                var auth = kalshiSigner.generateAuthHeader(apiKeyId, method, path);
+                var auth = kalshiSigner.generateAuthHeader(demoAccessKey, method, path);
+//                log.info("Signature : " + auth.getSignature());
+                log.info("Timestamp : " + auth.getTimestamp());
 
                 ClientRequest signed = ClientRequest.from(request)
-                        .header("KALSHI-ACCESS-KEY",       auth.getKALSHI_ACCESS_KEY())
-                        .header("KALSHI-ACCESS-SIGNATURE", auth.getKALSHI_ACCESS_SIGNATURE())
-                        .header("KALSHI-ACCESS-TIMESTAMP", auth.getKALSHI_ACCESS_TIMESTAMP())
-                        .build();
+                    .header("KALSHI-ACCESS-KEY",       auth.getAccessKey())
+                    .header("KALSHI-ACCESS-SIGNATURE", auth.getSignature())
+                    .header("KALSHI-ACCESS-TIMESTAMP", auth.getTimestamp())
+                    .build();
 
                 return Mono.just(signed);
 
@@ -124,5 +135,5 @@ public class WebClientConfig {
                 return Mono.error(new RuntimeException("Failed to sign Kalshi request", e));
             }
         });
-    }
+}
 }
