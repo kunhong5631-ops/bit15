@@ -9,9 +9,9 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.time.Instant;
 import java.time.LocalDateTime;
+import java.util.Arrays;
 import java.util.List;
 
-import static java.time.LocalTime.now;
 
 @Slf4j
 @Service
@@ -40,29 +40,29 @@ public class ApplyStrat {
     private volatile Double       baselinePrice;
     private volatile Market       currentMarket;
     private volatile Order        currentOrder;
-
+    private volatile Double       brtPrice;
     // ─── Scheduled Jobs ───────────────────────────────────────────────────────
 
     /** :00, :15, :30, :45 — snapshot baseline price and load market */
-//    @Scheduled(cron = "${schedule.cron.on-the-quarter}", zone = "${schedule.timezone}")
-//    public void runOnQuarter() {
-//        baselinePrice = fetchCrypto.getBitcoinPrice();
-//        currentMarket = fetchCurrentMarket();
-//        log.info("Quarter tick — baseline: ${}", baselinePrice);
-//    }
-//
-//    /** :05, :20, :35, :50 — evaluate and buy if conditions met */
-//    @Scheduled(cron = "${schedule.cron.offset}", zone = "${schedule.timezone}")
-//    public void runOnOffset() {
-//        if (baselinePrice == null || currentMarket == null) {
-//            log.warn("Offset tick skipped — baseline or market not ready");
-//            return;
-//        }
-//        Double price = fetchCrypto.getBitcoinPrice();
-//        currentMarket = fetchCurrentMarket();
-//        evaluateAndBuy(price);
-//    }
-//
+    @Scheduled(cron = "${schedule.cron.on-the-quarter}", zone = "${schedule.timezone}")
+    public void runOnQuarter() {
+        currentMarket = fetchCurrentMarket();
+        baselinePrice = currentMarket.getFloor_strike();
+        log.info("Quarter tick — baseline: ${}", baselinePrice);
+    }
+
+    /** :05, :20, :35, :50 — evaluate and buy if conditions met */
+    @Scheduled(cron = "${schedule.cron.offset}", zone = "${schedule.timezone}")
+    public void runOnOffset() {
+        if (baselinePrice == null || currentMarket == null) {
+            log.warn("Offset tick skipped — baseline or market not ready");
+            return;
+        }
+        Double price = getAveragePrice();
+        currentMarket = fetchCurrentMarket();
+        evaluateAndBuy(price);
+    }
+
     /** Configurable interval — check if we should exit position */
     @Scheduled(cron = "${schedule.cron.safe-handle}", zone = "${schedule.timezone}")
     public void runSafeHandle() {
@@ -70,151 +70,173 @@ public class ApplyStrat {
         Double BTCPriceFromCoinBase = fetchCrypto.getBitcoinPriceFromCoinBase();
         Double BTCPriceFromKraken = fetchCrypto.getBitCoinPriceFromKraken();
         Double BTCPriceFromBitStamp = fetchCrypto.getBitCoinPriceFromBitstamp();
+        double[] prices = {
+                BTCPriceFromCMC,
+                BTCPriceFromCoinBase,
+                BTCPriceFromKraken,
+                BTCPriceFromBitStamp
+        };
+
+        Arrays.sort(prices);
+        double medianPrice = (prices[1] + prices[2]) / 2.0;
         double averagePrice = (BTCPriceFromCMC+ BTCPriceFromCoinBase + BTCPriceFromKraken + BTCPriceFromBitStamp ) / 4;
         System.out.println("Time: " + LocalDateTime.now() + " BTCPriceFromCMC: " + BTCPriceFromCMC);
         System.out.println("Time: " + LocalDateTime.now() + " BTCPriceFromCoinBase: " + BTCPriceFromCoinBase);
         System.out.println("Time: " + LocalDateTime.now() + " BTCPriceFromKraken: " + BTCPriceFromKraken);
         System.out.println("Time: " + LocalDateTime.now() + " BTCPriceFromBitStamp: " + BTCPriceFromBitStamp);
         System.out.println("Time: " + LocalDateTime.now() + " Average Price: " + averagePrice);
+        System.out.println("Time: " + LocalDateTime.now() + " Medium Price: " + medianPrice);
         System.out.println("==================================================================");
-//        if (!hasActivePosition()) return;
-//        if (shouldExit()) sell(currentMarket, currentOrder.getOutcomeSide());
+        if (!hasActivePosition()) return;
+        if (shouldExit()) sell(currentMarket, currentOrder.getOutcomeSide());
     }
-//
-//    /** :14:30, :29:30, :44:30, :59:30 — last-minute high-multiplier play */
-//    @Scheduled(cron = "${schedule.cron.yolo}", zone = "${schedule.timezone}")
-//    public void runYolo() {
-//        if (baselinePrice == null) {
-//            log.warn("Yolo skipped — baseline not ready");
-//            return;
-//        }
-//        currentMarket = fetchCurrentMarket();  // fetch fresh market
-//        if (currentMarket == null) {
-//            log.warn("Yolo skipped — market not found");
-//            return;
-//        }
-//        yolo();
-//    }
-//
-//    // ─── Strategy Logic ───────────────────────────────────────────────────────
-//
-//    private void evaluateAndBuy(double price) {
-//        double percentDiff = ((price - baselinePrice) / baselinePrice) * 100;
-//        double priceDiff   = price - baselinePrice;
-//        double yesAsk = Double.parseDouble(currentMarket.getYes_ask_dollars());
-//        double noAsk = Double.parseDouble(currentMarket.getNo_ask_dollars());
-//        log.info("""
-//                ===== BTC PRICE ANALYSIS =====
-//                Baseline : ${%.2f}
-//                Current  : ${%.2f}
-//                Change   : ${%.2f}  ({%.4f}%%)
-//                Threshold: {%.4f}%%
-//                ==============================
-//                """, baselinePrice, price, priceDiff, Math.abs(percentDiff), buyPercentDiff);
-//
-//        if (Math.abs(percentDiff) <= buyPercentDiff) {
-//            log.info("No edge — skipping bet");
-//            return;
-//        }
-//
-//        String side = percentDiff > 0 ? "yes" : "no";
-//        log.info("Edge detected — buying {}", side);
-//        if (side.equals("yes")) {
-//            buy(currentMarket, "yes", (int) Math.floor(priceToSpend / yesAsk));
-//        } else {
-//            buy(currentMarket, "no", (int) Math.floor(priceToSpend/noAsk));
-//        }
-//    }
-//
-//    private void yolo() {
-//        double price = fetchCrypto.getBitcoinPrice();
-//        double yesAsk = Double.parseDouble(currentMarket.getYes_ask_dollars());
-//        double noAsk = Double.parseDouble(currentMarket.getNo_ask_dollars());
-//        double yesPayoutRatio = payoutRatio(yesAsk);
-//        double noPayoutRatio  = payoutRatio(noAsk);
-//        double priceDelta     = Math.abs(price - baselinePrice);
-//
-//        log.info("Yolo — delta: {} | yes: {}x | no: {}x", priceDelta, yesPayoutRatio, noPayoutRatio);
-//
-//        if (priceDelta > yoloPriceRange) {
-//            log.info("Yolo skipped — price delta {} exceeds range {}", priceDelta, yoloPriceRange);
-//            return;
-//        }
-//
-//        if (yesPayoutRatio > yoloMultiplier) {
-//            buy(currentMarket, "yes", (int) Math.floor(yoloPriceToSpend/yesAsk));
-//        }
-//        if (noPayoutRatio  > yoloMultiplier) {
-//            buy(currentMarket, "no", (int) Math.floor(yoloPriceToSpend/noAsk));
-//        }
-//    }
-//
-//    private boolean shouldExit() {
-//        if (currentMarket == null || currentOrder == null) return false;
-//
-//        long   secondsLeft = currentMarket.getClose_time().toEpochSecond() - Instant.now().getEpochSecond();
-//        double yesPrice    = Double.parseDouble(currentOrder.getYesPriceDollars());
-//        double noPrice     = Double.parseDouble(currentOrder.getNoPriceDollars());
-//        boolean isYes      = "yes".equals(currentOrder.getOutcomeSide());
-//        double  spread     = isYes ? noPrice - yesPrice : yesPrice - noPrice;
-//
-//        // Cut loss — time is short and position is bad
-//        if (secondsLeft < leaveOnBadMultiplierTime && spread > leaveOnBadMultiplier) {
-//            log.warn("Cutting loss — {}s left, spread: {}", secondsLeft, spread);
-//            return true;
-//        }
-//
-//        // Take profit — enough time left and position is good
-//        if (secondsLeft > leaveOnGoodMultiplierTime && spread > leaveOnGoodMultiplier) {
-//            log.info("Taking profit — {}s left, spread: {}", secondsLeft, spread);
-//            return true;
-//        }
-//
-//        return false;
-//    }
-//
-//    // ─── Helpers ──────────────────────────────────────────────────────────────
-//
-//    private Market fetchCurrentMarket() {
-//        String eventTicker = kalshiService.latestBtc15MinEventTicker();
-//        GetEventResponse res = kalshiService.getBTCEvent(eventTicker);
-//        if (res == null || res.getMarkets() == null || res.getMarkets().isEmpty()) {
-//            log.warn("No market found for ticker: {}", eventTicker);
-//            return null;
-//        }
-//        return res.getMarkets().getFirst();
-//    }
-//
-//    private boolean hasActivePosition() {
-//        return currentMarket != null && currentOrder != null;
-//    }
-//
-//    private double payoutRatio(Double askDollars) {
-//        return 1.0 / askDollars;
-//    }
-//
-//    // ─── Orders ───────────────────────────────────────────────────────────────
-//
-//    private void buy(Market market, String side, Integer count) {
-//        CreateOrderRequest createOrderRequest = new CreateOrderRequest(market.getTicker(), side, "buy");
-//        createOrderRequest.setCount(count);
-//        log.info("BUY {} on {} for {} contract", side, market.getTicker(), count);
-//        currentOrder = kalshiService.createOrder(createOrderRequest);
-//    }
-//
-//    private void sell(Market market, String side) {
-//        kalshiService.createOrder(
-//                new CreateOrderRequest(market.getTicker(), side, "sell")
-//        );
-//        log.info("SELL {} on {} for {} contract", side, market.getTicker(), currentOrder.getFillCountFp());
-//        currentOrder = null;
-//    }
-//
-//    // ─── Future Strategies ────────────────────────────────────────────────────
-//
-//    /** Bet against a streak longer than the historic max */
-//    private boolean streakContrarian(List<Market> history) {
-//        // TODO: count consecutive yes/no, bet opposite if > longestYesStreak / longestNoStreak
-//        return false;
-//    }
+
+    /** :14:30, :29:30, :44:30, :59:30 — last-minute high-multiplier play */
+    @Scheduled(cron = "${schedule.cron.yolo}", zone = "${schedule.timezone}")
+    public void runYolo() {
+        if (baselinePrice == null) {
+            log.warn("Yolo skipped — baseline not ready");
+            return;
+        }
+        currentMarket = fetchCurrentMarket();  // fetch fresh market
+        if (currentMarket == null) {
+            log.warn("Yolo skipped — market not found");
+            return;
+        }
+        yolo();
+    }
+
+    // ─── Strategy Logic ───────────────────────────────────────────────────────
+
+    private void evaluateAndBuy(double price) {
+        double percentDiff = ((price - baselinePrice) / baselinePrice) * 100;
+        double priceDiff   = price - baselinePrice;
+        double yesAsk = Double.parseDouble(currentMarket.getYes_ask_dollars());
+        double noAsk = Double.parseDouble(currentMarket.getNo_ask_dollars());
+        log.info("""
+                ===== BTC PRICE ANALYSIS =====
+                Baseline : ${%.2f}
+                Current  : ${%.2f}
+                Change   : ${%.2f}  ({%.4f}%%)
+                Threshold: {%.4f}%%
+                ==============================
+                """, baselinePrice, price, priceDiff, Math.abs(percentDiff), buyPercentDiff);
+
+        if (Math.abs(percentDiff) <= buyPercentDiff) {
+            log.info("No edge — skipping bet");
+            return;
+        }
+
+        String side = percentDiff > 0 ? "yes" : "no";
+        log.info("Edge detected — buying {}", side);
+        if (side.equals("yes")) {
+            buy(currentMarket, "yes", (int) Math.floor(priceToSpend / yesAsk));
+        } else {
+            buy(currentMarket, "no", (int) Math.floor(priceToSpend/noAsk));
+        }
+    }
+
+    private void yolo() {
+        double price = this.brtPrice;
+        double yesAsk = Double.parseDouble(currentMarket.getYes_ask_dollars());
+        double noAsk = Double.parseDouble(currentMarket.getNo_ask_dollars());
+        double yesPayoutRatio = payoutRatio(yesAsk);
+        double noPayoutRatio  = payoutRatio(noAsk);
+        double priceDelta     = Math.abs(price - baselinePrice);
+
+        log.info("Yolo — delta: {} | yes: {}x | no: {}x", priceDelta, yesPayoutRatio, noPayoutRatio);
+
+        if (priceDelta > yoloPriceRange) {
+            log.info("Yolo skipped — price delta {} exceeds range {}", priceDelta, yoloPriceRange);
+            return;
+        }
+
+        if (yesPayoutRatio > yoloMultiplier) {
+            buy(currentMarket, "yes", (int) Math.floor(yoloPriceToSpend/yesAsk));
+        }
+        if (noPayoutRatio  > yoloMultiplier) {
+            buy(currentMarket, "no", (int) Math.floor(yoloPriceToSpend/noAsk));
+        }
+    }
+
+    private boolean shouldExit() {
+        if (currentMarket == null || currentOrder == null) return false;
+
+        long   secondsLeft = currentMarket.getClose_time().toEpochSecond() - Instant.now().getEpochSecond();
+        double yesPrice    = Double.parseDouble(currentOrder.getYesPriceDollars());
+        double noPrice     = Double.parseDouble(currentOrder.getNoPriceDollars());
+        boolean isYes      = "yes".equals(currentOrder.getOutcomeSide());
+        double  spread     = isYes ? noPrice - yesPrice : yesPrice - noPrice;
+
+        // Cut loss — time is short and position is bad
+        if (secondsLeft < leaveOnBadMultiplierTime && spread > leaveOnBadMultiplier) {
+            log.warn("Cutting loss — {}s left, spread: {}", secondsLeft, spread);
+            return true;
+        }
+
+        // Take profit — enough time left and position is good
+        if (secondsLeft > leaveOnGoodMultiplierTime && spread > leaveOnGoodMultiplier) {
+            log.info("Taking profit — {}s left, spread: {}", secondsLeft, spread);
+            return true;
+        }
+
+        return false;
+    }
+
+    // ─── Helpers ──────────────────────────────────────────────────────────────
+
+    private Market fetchCurrentMarket() {
+        String eventTicker = kalshiService.latestBtc15MinEventTicker();
+        GetEventResponse res = kalshiService.getBTCEvent(eventTicker);
+        if (res == null || res.getMarkets() == null || res.getMarkets().isEmpty()) {
+            log.warn("No market found for ticker: {}", eventTicker);
+            return null;
+        }
+        return res.getMarkets().getFirst();
+    }
+
+    private boolean hasActivePosition() {
+        return currentMarket != null && currentOrder != null;
+    }
+
+    private double payoutRatio(Double askDollars) {
+        return 1.0 / askDollars;
+    }
+
+    // ─── Orders ───────────────────────────────────────────────────────────────
+
+    private void buy(Market market, String side, Integer count) {
+        CreateOrderRequest createOrderRequest = new CreateOrderRequest(market.getTicker(), side, "buy");
+        createOrderRequest.setCount(count);
+        log.info("BUY {} on {} for {} contract", side, market.getTicker(), count);
+        currentOrder = kalshiService.createOrder(createOrderRequest);
+    }
+
+    private void sell(Market market, String side) {
+        kalshiService.createOrder(
+                new CreateOrderRequest(market.getTicker(), side, "sell")
+        );
+        log.info("SELL {} on {} for {} contract", side, market.getTicker(), currentOrder.getFillCountFp());
+        currentOrder = null;
+    }
+
+    private Double getAveragePrice(){
+        Double BTCPriceFromCMC = fetchCrypto.getBitcoinPriceFromCoinMarketCap();
+        Double BTCPriceFromCoinBase = fetchCrypto.getBitcoinPriceFromCoinBase();
+        Double BTCPriceFromKraken = fetchCrypto.getBitCoinPriceFromKraken();
+        Double BTCPriceFromBitStamp = fetchCrypto.getBitCoinPriceFromBitstamp();
+        return (BTCPriceFromCMC+ BTCPriceFromCoinBase + BTCPriceFromKraken + BTCPriceFromBitStamp ) / 4;
+    }
+
+    // ─── Future Strategies ────────────────────────────────────────────────────
+
+    /** Bet against a streak longer than the historic max */
+    private boolean streakContrarian(List<Market> history) {
+        // TODO: count consecutive yes/no, bet opposite if > longestYesStreak / longestNoStreak
+        return false;
+    }
+    public void updateBrtiPrice(Double price) {
+        this.brtPrice = price;
+        log.info("BRTI price updated: ${}", price);
+    }
 }
