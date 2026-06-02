@@ -142,7 +142,7 @@ public class ApplyStrat {
         double price = this.brtPrice;
         log.info("Current Market: {}", currentMarket);
         double yesAsk = Double.parseDouble(currentMarket.getYes_ask_dollars());
-        double noAsk = Double.parseDouble(currentMarket.getYes_ask_dollars());
+        double noAsk = Double.parseDouble(currentMarket.getNo_ask_dollars());
         double yesPayoutRatio = payoutRatio(yesAsk);
         double noPayoutRatio  = payoutRatio(noAsk);
         double priceDelta     = Math.abs(price - baselinePrice);
@@ -161,7 +161,7 @@ public class ApplyStrat {
             buy(currentMarket, "yes", (int) Math.floor(yoloPriceToSpend /yesAsk),currentMarket.getYes_ask_dollars());
             this.bought = true;
         }else if (noPayoutRatio  > yoloMultiplier) {
-            buy(currentMarket, "no", (int) Math.floor(yoloPriceToSpend/noAsk), currentMarket.getYes_ask_dollars());
+            buy(currentMarket, "no", (int) Math.floor(yoloPriceToSpend/noAsk), currentMarket.getNo_ask_dollars());
             this.bought = true;
         }
     }
