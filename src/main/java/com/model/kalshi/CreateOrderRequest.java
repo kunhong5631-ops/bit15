@@ -51,7 +51,13 @@ public class CreateOrderRequest {
     private Boolean cancelOrderOnPause;
 
     @JsonProperty("self_trade_prevention_type")
-    private String selfTradePreventionType;     // "taker_at_cross" | "maker"
+    private String selfTradePreventionType; // "taker_at_cross" | "maker"
+
+    @JsonProperty("yes_price_dollars")
+    private String yesPriceDollars;             // e.g. "0.5600"
+
+    @JsonProperty("no_price_dollars")
+    private String noPriceDollars;
 
 
     public CreateOrderRequest(String ticker, String side, String action) {

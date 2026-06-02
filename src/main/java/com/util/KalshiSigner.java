@@ -18,11 +18,11 @@ import java.util.Base64;
 @Component
 public class KalshiSigner {
 
-//    @Value("${betting.privateKeyPath}")
-//    private String privateKeyPath;
+    @Value("${betting.privateKeyPath}")
+    private String privateKeyPath;
 
-    @Value("${betting.demoPrivateKeyPath}")
-    private String bettingDemoPrivateKeyPath;
+//    @Value("${betting.demoPrivateKeyPath}")
+//    private String bettingDemoPrivateKeyPath;
 
     private PrivateKey privateKey;
 
@@ -31,7 +31,7 @@ public class KalshiSigner {
         // Register BouncyCastle as a security provider
         Security.addProvider(new BouncyCastleProvider());
 
-        PEMParser pemParser = new PEMParser(new FileReader(bettingDemoPrivateKeyPath));
+        PEMParser pemParser = new PEMParser(new FileReader(privateKeyPath));
         JcaPEMKeyConverter converter = new JcaPEMKeyConverter().setProvider("BC");
         Object obj = pemParser.readObject();
         pemParser.close();
@@ -41,7 +41,7 @@ public class KalshiSigner {
         } else if (obj instanceof org.bouncycastle.asn1.pkcs.PrivateKeyInfo) {
             privateKey = converter.getPrivateKey((org.bouncycastle.asn1.pkcs.PrivateKeyInfo) obj);
         } else {
-            throw new RuntimeException("Could not load private key from: " + bettingDemoPrivateKeyPath);
+            throw new RuntimeException("Could not load private key from: " + privateKeyPath);
         }
     }
 

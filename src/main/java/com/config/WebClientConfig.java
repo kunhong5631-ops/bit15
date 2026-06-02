@@ -38,17 +38,17 @@ public class WebClientConfig {
     @Value("${api.bitStampUrl}")
     private String bitStampUrl;
 
-//    @Value("${betting.baseurl}")
-//    private String baseUrl;
+    @Value("${betting.baseurl}")
+    private String baseUrl;
 
-    @Value("${betting.demoBaseUrl}")
-    private String demoBaseUrl;
+//    @Value("${betting.demoBaseUrl}")
+//    private String demoBaseUrl;
 
-//    @Value("${betting.accessKey}")
-//    private String apiKeyId;
+    @Value("${betting.accessKey}")
+    private String apiKeyId;
 
-    @Value("${betting.demoAccessKey}")
-    private String demoAccessKey;
+//    @Value("${betting.demoAccessKey}")
+//    private String demoAccessKey;
 
 
     private final KalshiSigner kalshiSigner;
@@ -104,7 +104,7 @@ public class WebClientConfig {
                 );
 
         return WebClient.builder()
-                .baseUrl(demoBaseUrl)
+                .baseUrl(baseUrl)
                 .clientConnector(new ReactorClientHttpConnector(httpClient))
                 .defaultHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
                 .filter(kalshiSigningFilter())
@@ -119,7 +119,7 @@ public class WebClientConfig {
                 String method = request.method().name();
                 String path   = request.url().getPath();
 
-                var auth = kalshiSigner.generateAuthHeader(demoAccessKey, method, path);
+                var auth = kalshiSigner.generateAuthHeader(apiKeyId, method, path);
 //                log.info("Signature : " + auth.getSignature());
                 log.info("Timestamp : " + auth.getTimestamp());
 

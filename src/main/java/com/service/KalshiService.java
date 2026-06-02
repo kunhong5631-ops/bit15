@@ -1,5 +1,7 @@
 package com.service;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.model.kalshi.*;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -93,16 +95,39 @@ public class KalshiService {
     }
 
 
-    public Order createOrder(CreateOrderRequest orderRequest) {
-        return kalshiWebClient.post()
-                .uri(createOrderPath)
-                .bodyValue(orderRequest)
-                .retrieve()
-                .onStatus(HttpStatusCode::is4xxClientError,
-                        res -> res.bodyToMono(String.class)
-                                .map(body -> new RuntimeException("Order failed 4xx: " + body)))
-                .bodyToMono(CreateOrderResponse.class)
-                .map(CreateOrderResponse::getOrder)
-                .block();
+//    public Order createOrder(CreateOrderRequest orderRequest) {
+//        return kalshiWebClient.post()
+//                .uri(createOrderPath)
+//                .bodyValue(orderRequest)
+//                .retrieve()
+//                .onStatus(HttpStatusCode::is4xxClientError,
+//                        res -> res.bodyToMono(String.class)
+//                                .map(body -> new RuntimeException("Order failed 4xx: " + body)))
+//                .bodyToMono(CreateOrderResponse.class)
+//                .map(CreateOrderResponse::getOrder)
+//                .block();
+//    }
+public Order createOrder(CreateOrderRequest orderRequest) {
+    // 👇 add this
+    try {
+        ObjectMapper mapper = new ObjectMapper();
+        mapper.setSerializationInclusion(JsonInclude.Include.NON_NULL);
+        System.out.println("=== ORDER REQUEST JSON ===");
+        System.out.println(mapper.writeValueAsString(orderRequest));
+        System.out.println("==========================");
+    } catch (Exception e) {
+        System.out.println("Could not serialize order request");
     }
+
+    return kalshiWebClient.post()
+            .uri(createOrderPath)
+            .bodyValue(orderRequest)
+            .retrieve()
+            .onStatus(HttpStatusCode::is4xxClientError,
+                    res -> res.bodyToMono(String.class)
+                            .map(body -> new RuntimeException("Order failed 4xx: " + body)))
+            .bodyToMono(CreateOrderResponse.class)
+            .map(CreateOrderResponse::getOrder)
+            .block();
+}
 }

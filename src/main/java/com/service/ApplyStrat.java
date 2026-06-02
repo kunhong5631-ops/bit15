@@ -93,10 +93,7 @@ public class ApplyStrat {
 //    }
 
     /** :14:30, :29:30, :44:30, :59:30 — last-minute high-multiplier play */
-    @Scheduled(cron = "${schedule.cron.yolo.1}", zone = "${schedule.timezone}")
-    @Scheduled(cron = "${schedule.cron.yolo.2}", zone = "${schedule.timezone}")
-    @Scheduled(cron = "${schedule.cron.yolo.3}", zone = "${schedule.timezone}")
-    @Scheduled(cron = "${schedule.cron.yolo.4}", zone = "${schedule.timezone}")
+    @Scheduled(cron = "${schedule.cron.yolo}", zone = "${schedule.timezone}")
     public void runYolo() {
         currentMarket = fetchCurrentMarket(); // fetch fresh market
         if (currentMarket == null) {
@@ -143,9 +140,9 @@ public class ApplyStrat {
 // 2026-05-31T23:15:00.119-04:00  INFO 17812 --- [   scheduling-1] com.service.ApplyStrat                   : Quarter tick — baseline: $null this was printed out at last, this should not be check it out
     private void yolo() {
         double price = this.brtPrice;
-        log.info("Current Market: " + currentMarket);
+        log.info("Current Market: {}", currentMarket);
         double yesAsk = Double.parseDouble(currentMarket.getYes_ask_dollars());
-        double noAsk = Double.parseDouble(currentMarket.getNo_ask_dollars());
+        double noAsk = Double.parseDouble(currentMarket.getYes_ask_dollars());
         double yesPayoutRatio = payoutRatio(yesAsk);
         double noPayoutRatio  = payoutRatio(noAsk);
         double priceDelta     = Math.abs(price - baselinePrice);
@@ -161,12 +158,44 @@ public class ApplyStrat {
         }
 
         if (yesPayoutRatio > yoloMultiplier) {
-            buy(currentMarket, "yes", (int) Math.floor(yoloPriceToSpend /yesAsk), (int) yesAsk);
+            buy(currentMarket, "yes", (int) Math.floor(yoloPriceToSpend /yesAsk),currentMarket.getYes_ask_dollars());
             this.bought = true;
         }else if (noPayoutRatio  > yoloMultiplier) {
-            buy(currentMarket, "no", (int) Math.floor(yoloPriceToSpend/noAsk), (int) noAsk);
+            buy(currentMarket, "no", (int) Math.floor(yoloPriceToSpend/noAsk), currentMarket.getYes_ask_dollars());
             this.bought = true;
         }
+    }
+
+    // ─── Orders ───────────────────────────────────────────────────────────────
+
+    private void buy(Market market, String side, Integer count, String price) {
+        CreateOrderRequest request = new CreateOrderRequest(market.getTicker(), side, "buy");
+        request.setCount(count);
+
+        if (side.equals("yes")) {
+            request.setYesPriceDollars(price);
+        } else {
+            request.setNoPriceDollars(price);
+        }
+
+        currentOrder = kalshiService.createOrder(request);
+
+        if (currentOrder == null) {
+            log.error("Order failed — null response for {} {} x{}", side, market.getTicker(), count);
+            return;
+        }
+
+        // ─── unified log — works for both yes and no ──────────────────────────
+        String priceDollars = side.equals("yes")
+                ? currentOrder.getYesPriceDollars()
+                : currentOrder.getNoPriceDollars();
+
+        log.info("BUY {} | ticker: {} | filled: {} | price: ${}",
+                currentOrder.getOutcomeSide(),
+                currentOrder.getTicker(),
+                currentOrder.getFillCountFp(),
+                priceDollars
+        );
     }
 
 //    private boolean shouldExit() {
@@ -213,37 +242,6 @@ public class ApplyStrat {
         return 1.0 / askDollars;
     }
 
-    // ─── Orders ───────────────────────────────────────────────────────────────
-
-    private void buy(Market market, String side, Integer count, int price) {
-        CreateOrderRequest request = new CreateOrderRequest(market.getTicker(), side, "buy");
-        request.setCount(count);
-
-        if (side.equals("yes")) {
-            request.setYesPrice(price);
-        } else {
-            request.setNoPrice(price);
-        }
-
-        currentOrder = kalshiService.createOrder(request);
-
-        if (currentOrder == null) {
-            log.error("Order failed — null response for {} {} x{}", side, market.getTicker(), count);
-            return;
-        }
-
-        // ─── unified log — works for both yes and no ──────────────────────────
-        String priceDollars = side.equals("yes")
-                ? currentOrder.getYesPriceDollars()
-                : currentOrder.getNoPriceDollars();
-
-        log.info("✅ BUY {} | ticker: {} | filled: {} | price: ${}",
-                currentOrder.getOutcomeSide(),
-                currentOrder.getTicker(),
-                currentOrder.getFillCountFp(),
-                priceDollars
-        );
-    }
 
 //    private void sell(Market market, String side) {
 //        kalshiService.createOrder(
