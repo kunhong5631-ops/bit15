@@ -155,10 +155,11 @@ public class ApplyStrat {
         }
         if(this.bought.equals(true)){
             log.info("yolo skipped - already bought");
+            return;
         }
 
         if (yesPayoutRatio > yoloMultiplier) {
-            buy(currentMarket, "yes", (int) Math.floor(yoloPriceToSpend /yesAsk),currentMarket.getYes_ask_dollars());
+            buy(currentMarket, "yes", (int) Math.floor(yoloPriceToSpend/yesAsk),currentMarket.getYes_ask_dollars());
             this.bought = true;
         }else if (noPayoutRatio  > yoloMultiplier) {
             buy(currentMarket, "no", (int) Math.floor(yoloPriceToSpend/noAsk), currentMarket.getNo_ask_dollars());
