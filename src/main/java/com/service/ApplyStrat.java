@@ -35,7 +35,7 @@ public class ApplyStrat {
     @Value("${strat.leaveOnBadMultiplier}")      private Double  leaveOnBadMultiplier;
     @Value("${strat.yoloPriceToSpend}")          private Integer yoloPriceToSpend;
     @Value("${strat.priceToSpend}")              private Integer priceToSpend;
-    
+
     // ─── State ────────────────────────────────────────────────────────────────
 
     private volatile Double       baselinePrice;
@@ -97,8 +97,9 @@ public class ApplyStrat {
 //        if (shouldExit()) sell(currentMarket, currentOrder.getOutcomeSide());
 //    }
 
-    /** :14:07 to 15 , :29:07 to 30, :44:07 to 45:, :59:07 to 60 — last-minute high-multiplier play */
-    //Edge case where brti price is from the last iteration, not good
+    // :14:07 to 15 , :29:07 to 30, :44:07 to 45:, :59:07 to 60 — last-minute high-multiplier play //
+    // priceReceived is placed to fix the below issue but the first interval i.e 14:07, 29:07 will be skipped - fix
+    // Edge case where brti price is from the last iteration, not good
     @Scheduled(cron = "${schedule.cron.yolo}", zone = "${schedule.timezone}")
     public void runYolo() {
         if (!priceReceived) {
@@ -147,8 +148,6 @@ public class ApplyStrat {
 //            buy(currentMarket, "no", (int) Math.floor(priceToSpend/noAsk));
 //        }
 //    }
-// print out currentMarket and see if we are actually getting data, payout ratio is at 1 for some reason. when it should not.
-// 2026-05-31T23:15:00.119-04:00  INFO 17812 --- [   scheduling-1] com.service.ApplyStrat                   : Quarter tick — baseline: $null this was printed out at last, this should not be check it out
     private void yolo() {
         double price = this.brtPrice;
         log.info("Current Market: {}", currentMarket);

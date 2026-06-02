@@ -1,7 +1,11 @@
 package com.model.kalshi;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import lombok.Getter;
+import lombok.Setter;
 
+@Getter
+@Setter
 public class KalshiOrderRequest {
 
     @JsonProperty("ticker")
@@ -36,6 +40,4 @@ public class KalshiOrderRequest {
         this.postOnly = false;
         this.reduceOnly = false;
     }
-
-    // Getters & Setters
 }
