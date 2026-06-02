@@ -35,13 +35,15 @@ public class ApplyStrat {
     @Value("${strat.leaveOnBadMultiplier}")      private Double  leaveOnBadMultiplier;
     @Value("${strat.yoloPriceToSpend}")          private Integer yoloPriceToSpend;
     @Value("${strat.priceToSpend}")              private Integer priceToSpend;
+    
     // ─── State ────────────────────────────────────────────────────────────────
 
     private volatile Double       baselinePrice;
     private volatile Market       currentMarket;
     private volatile Order        currentOrder;
     private volatile Double       brtPrice;
-    private volatile Boolean      bought = false;
+    private volatile boolean      bought = false;
+    private volatile boolean      priceReceived = false;
     // ─── Scheduled Jobs ───────────────────────────────────────────────────────
 
     /** :00, :15, :30, :45 — snapshot baseline price and load market */
@@ -49,6 +51,9 @@ public class ApplyStrat {
     public void runOnQuarter() {
         currentMarket = fetchCurrentMarket();
         baselinePrice = currentMarket.getFloor_strike();
+        if(bought){
+            this.bought=false;
+        }
         log.info("Quarter tick — baseline: ${}", baselinePrice);
     }
 
@@ -92,18 +97,24 @@ public class ApplyStrat {
 //        if (shouldExit()) sell(currentMarket, currentOrder.getOutcomeSide());
 //    }
 
-    /** :14:30, :29:30, :44:30, :59:30 — last-minute high-multiplier play */
+    /** :14:07 to 15 , :29:07 to 30, :44:07 to 45:, :59:07 to 60 — last-minute high-multiplier play */
+    //Edge case where brti price is from the last iteration, not good
     @Scheduled(cron = "${schedule.cron.yolo}", zone = "${schedule.timezone}")
     public void runYolo() {
+        if (!priceReceived) {
+            log.info("Yolo skipped — BRT price not yet received");
+            return;
+        }
         currentMarket = fetchCurrentMarket(); // fetch fresh market
         if (currentMarket == null) {
-            log.warn("Yolo skipped — market not found");
+            log.info("Yolo skipped — market not found");
             return;
         }
         if (baselinePrice == null) {
             baselinePrice = currentMarket.getFloor_strike();
             log.info("Setting the baseline price to ${}", baselinePrice);
         }
+        priceReceived = false;
         yolo();
     }
 
@@ -153,7 +164,7 @@ public class ApplyStrat {
             log.info("Yolo skipped — price delta {} exceeds range {}", priceDelta, yoloPriceRange);
             return;
         }
-        if(this.bought.equals(true)){
+        if(this.bought){
             log.info("yolo skipped - already bought");
             return;
         }
@@ -269,6 +280,7 @@ public class ApplyStrat {
 //    }
     public void updateBrtiPrice(Double price) {
         this.brtPrice = price;
+        this.priceReceived = true;
         log.info("BRTI price updated: ${}", price);
     }
 }
