@@ -12,52 +12,57 @@ import java.time.LocalDateTime;
 import java.util.Arrays;
 import java.util.List;
 
-
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class ApplyStrat {
-
-    private final FetchCrypto    fetchCrypto;
-    private final KalshiService  kalshiService;
-
+    private final FetchCrypto fetchCrypto;
+    private final KalshiService kalshiService;
     // ─── Config ───────────────────────────────────────────────────────────────
-
-    @Value("${strat.buyPercentDiff}")       private Double  buyPercentDiff;
-    @Value("${strat.yoloPriceRange}")       private Integer yoloPriceRange;
-    @Value("${strat.yoloMultiplier}")       private Double  yoloMultiplier;
-    @Value("${strat.longestYesStreak}")     private Integer longestYesStreak;
-    @Value("${strat.longestNoStreak}")      private Integer longestNoStreak;
-
-    @Value("${strat.leaveOnGoodMultiplierTime}") private Integer leaveOnGoodMultiplierTime;
-    @Value("${strat.leaveOnGoodMultiplier}")     private Double  leaveOnGoodMultiplier;
-    @Value("${strat.leaveOnBadMultiplierTime}")  private Integer leaveOnBadMultiplierTime;
-    @Value("${strat.leaveOnBadMultiplier}")      private Double  leaveOnBadMultiplier;
-    @Value("${strat.yoloPriceToSpend}")          private Integer yoloPriceToSpend;
-    @Value("${strat.priceToSpend}")              private Integer priceToSpend;
-
+    @Value("${strat.buyPercentDiff}")
+    private Double buyPercentDiff;
+    @Value("${strat.yoloPriceRange}")
+    private Integer yoloPriceRange;
+    @Value("${strat.yoloMultiplier}")
+    private Double yoloMultiplier;
+    @Value("${strat.longestYesStreak}")
+    private Integer longestYesStreak;
+    @Value("${strat.longestNoStreak}")
+    private Integer longestNoStreak;
+    @Value("${strat.leaveOnGoodMultiplierTime}")
+    private Integer leaveOnGoodMultiplierTime;
+    @Value("${strat.leaveOnGoodMultiplier}")
+    private Double leaveOnGoodMultiplier;
+    @Value("${strat.leaveOnBadMultiplierTime}")
+    private Integer leaveOnBadMultiplierTime;
+    @Value("${strat.leaveOnBadMultiplier}")
+    private Double leaveOnBadMultiplier;
+    @Value("${strat.yoloPriceToSpend}")
+    private Integer yoloPriceToSpend;
+    @Value("${strat.priceToSpend}")
+    private Integer priceToSpend;
     // ─── State ────────────────────────────────────────────────────────────────
-
-    private volatile Double       baselinePrice;
-    private volatile Market       currentMarket;
-    private volatile Order        currentOrder;
-    private volatile Double       brtPrice;
-    private volatile boolean      bought = false;
-    private volatile boolean      priceReceived = false;
+    private volatile Double baselinePrice;
+    private volatile Market currentMarket;
+    private volatile Order currentOrder;
+    private volatile Double brtPrice;
+    private volatile boolean bought = false;
+    private volatile boolean priceReceived = false;
     // ─── Scheduled Jobs ───────────────────────────────────────────────────────
 
-    /** :01, :16, :31, :46 — snapshot baseline price and load market */
+    /**
+     * :01, :16, :31, :46 — snapshot baseline price and load market
+     */
     @Scheduled(cron = "${schedule.cron.on-the-quarter}", zone = "${schedule.timezone}")
     public void runOnQuarter() {
         currentMarket = fetchCurrentMarket();
         baselinePrice = currentMarket.getFloor_strike();
-        if(bought){
-            this.bought=false;
+        if (bought) {
+            this.bought = false;
         }
         log.info("Quarter tick — baseline: ${}", baselinePrice);
         priceReceived = false;
     }
-
 //    /** :05, :20, :35, :50 — evaluate and buy if conditions met */
 //    @Scheduled(cron = "${schedule.cron.offset}", zone = "${schedule.timezone}")
 //    public void runOnOffset() {
@@ -69,7 +74,6 @@ public class ApplyStrat {
 //        currentMarket = fetchCurrentMarket();
 //        evaluateAndBuy(price);
 //    }
-
 //    /** Configurable interval — check if we should exit position */
 //    @Scheduled(cron = "${schedule.cron.safe-handle}", zone = "${schedule.timezone}")
 //    public void runSafeHandle() {
@@ -154,53 +158,44 @@ public class ApplyStrat {
         double yesAsk = Double.parseDouble(currentMarket.getYes_ask_dollars());
         double noAsk = Double.parseDouble(currentMarket.getNo_ask_dollars());
         double yesPayoutRatio = payoutRatio(yesAsk);
-        double noPayoutRatio  = payoutRatio(noAsk);
-        double priceDelta     = Math.abs(price - baselinePrice);
-
-        log.info("Yolo — delta: {} | yes ask: {} - yes: {}x | no ask: {} - no: {}x", priceDelta,yesAsk, yesPayoutRatio, noAsk ,noPayoutRatio);
-
+        double noPayoutRatio = payoutRatio(noAsk);
+        double priceDelta = Math.abs(price - baselinePrice);
+        log.info("Yolo — delta: {} | yes ask: {} - yes: {}x | no ask: {} - no: {}x", priceDelta, yesAsk, yesPayoutRatio, noAsk, noPayoutRatio);
         if (priceDelta > yoloPriceRange) {
             log.info("Yolo skipped — price delta {} exceeds range {}", priceDelta, yoloPriceRange);
             return;
         }
-        if(this.bought){
+        if (this.bought) {
             log.info("yolo skipped - already bought");
             return;
         }
-
         if (yesPayoutRatio > yoloMultiplier) {
-            buy(currentMarket, "yes", (int) Math.floor(yoloPriceToSpend/yesAsk),currentMarket.getYes_ask_dollars());
+            buy(currentMarket, "yes", (int) Math.floor(yoloPriceToSpend / yesAsk), currentMarket.getYes_ask_dollars());
             this.bought = true;
-        }else if (noPayoutRatio  > yoloMultiplier) {
-            buy(currentMarket, "no", (int) Math.floor(yoloPriceToSpend/noAsk), currentMarket.getNo_ask_dollars());
+        } else if (noPayoutRatio > yoloMultiplier) {
+            buy(currentMarket, "no", (int) Math.floor(yoloPriceToSpend / noAsk), currentMarket.getNo_ask_dollars());
             this.bought = true;
         }
     }
-
     // ─── Orders ───────────────────────────────────────────────────────────────
 
     private void buy(Market market, String side, Integer count, String price) {
         CreateOrderRequest request = new CreateOrderRequest(market.getTicker(), side, "buy");
         request.setCount(count);
-
         if (side.equals("yes")) {
             request.setYesPriceDollars(price);
         } else {
             request.setNoPriceDollars(price);
         }
-
         currentOrder = kalshiService.createOrder(request);
-
         if (currentOrder == null) {
             log.error("Order failed — null response for {} {} x{}", side, market.getTicker(), count);
             return;
         }
-
         // ─── unified log — works for both yes and no ──────────────────────────
         String priceDollars = side.equals("yes")
                 ? currentOrder.getYesPriceDollars()
                 : currentOrder.getNoPriceDollars();
-
         log.info("BUY {} | ticker: {} | filled: {} | price: ${}",
                 currentOrder.getOutcomeSide(),
                 currentOrder.getTicker(),
@@ -209,6 +204,43 @@ public class ApplyStrat {
         );
     }
 
+    private void sell() {
+        if (currentOrder == null) {
+            log.warn("SELL skipped - currentOrder is null");
+            return;
+        }
+        double filledContracts = Double.parseDouble(currentOrder.getFillCountFp());
+        log.info("Order details | fillCountFp={} | remainingCountFp={} | status={}",
+                currentOrder.getFillCountFp(),
+                currentOrder.getRemainingCountFp(),
+                currentOrder.getStatus()
+        );
+        log.info("Preparing SELL order | ticker={} | outcomeSide={} | filledContracts={} | orderId={}",
+                currentOrder.getTicker(),
+                currentOrder.getOutcomeSide(),
+                filledContracts,
+                currentOrder.getOrderId()
+        );
+        CreateOrderRequest request = new CreateOrderRequest(
+                currentOrder.getTicker(),
+                currentOrder.getOutcomeSide(),
+                "sell"
+        );
+        request.setCount((int) filledContracts);
+        log.info("Submitting SELL | ticker={} | side={} | count={}",
+                request.getTicker(),
+                request.getSide(),
+                request.getCount()
+        );
+        kalshiService.createOrder(request);
+        log.info("SELL submitted successfully | ticker={} | side={} | count={}",
+                request.getTicker(),
+                request.getSide(),
+                request.getCount()
+        );
+        currentOrder = null;
+        log.info("Current order cleared");
+    }
 //    private boolean shouldExit() {
 //        if (currentMarket == null || currentOrder == null) return false;
 //
@@ -232,7 +264,6 @@ public class ApplyStrat {
 //
 //        return false;
 //    }
-
     // ─── Helpers ──────────────────────────────────────────────────────────────
 
     private Market fetchCurrentMarket() {
@@ -244,7 +275,6 @@ public class ApplyStrat {
         }
         return res.getMarkets().getFirst();
     }
-
 //    private boolean hasActivePosition() {
 //        return currentMarket != null && currentOrder != null;
 //    }
@@ -252,16 +282,6 @@ public class ApplyStrat {
     private double payoutRatio(Double askDollars) {
         return 1.0 / askDollars;
     }
-
-
-//    private void sell(Market market, String side) {
-//        kalshiService.createOrder(
-//                new CreateOrderRequest(market.getTicker(), side, "sell")
-//        );
-//        log.info("SELL {} on {} for {} contract", side, market.getTicker(), currentOrder.getFillCountFp());
-//        currentOrder = null;
-//    }
-
 //    private Double getAveragePrice(){
 //        Double BTCPriceFromCMC = fetchCrypto.getBitcoinPriceFromCoinMarketCap();
 //        Double BTCPriceFromCoinBase = fetchCrypto.getBitcoinPriceFromCoinBase();
@@ -269,10 +289,11 @@ public class ApplyStrat {
 //        Double BTCPriceFromBitStamp = fetchCrypto.getBitCoinPriceFromBitstamp();
 //        return (BTCPriceFromCMC+ BTCPriceFromCoinBase + BTCPriceFromKraken + BTCPriceFromBitStamp ) / 4;
 //    }
-
     // ─── Future Strategies ────────────────────────────────────────────────────
 
-    /** Bet against a streak longer than the historic max */
+    /**
+     * Bet against a streak longer than the historic max
+     */
 //    private boolean streakContrarian(List<Market> history) {
 //        // TODO: count consecutive yes/no, bet opposite if > longestYesStreak / longestNoStreak
 //        return false;
