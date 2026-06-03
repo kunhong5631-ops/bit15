@@ -46,7 +46,7 @@ public class ApplyStrat {
     private volatile boolean      priceReceived = false;
     // ─── Scheduled Jobs ───────────────────────────────────────────────────────
 
-    /** :00, :15, :30, :45 — snapshot baseline price and load market */
+    /** :01, :16, :31, :46 — snapshot baseline price and load market */
     @Scheduled(cron = "${schedule.cron.on-the-quarter}", zone = "${schedule.timezone}")
     public void runOnQuarter() {
         currentMarket = fetchCurrentMarket();
@@ -55,6 +55,7 @@ public class ApplyStrat {
             this.bought=false;
         }
         log.info("Quarter tick — baseline: ${}", baselinePrice);
+        priceReceived = false;
     }
 
 //    /** :05, :20, :35, :50 — evaluate and buy if conditions met */
@@ -115,7 +116,6 @@ public class ApplyStrat {
             baselinePrice = currentMarket.getFloor_strike();
             log.info("Setting the baseline price to ${}", baselinePrice);
         }
-        priceReceived = false;
         yolo();
     }
 
