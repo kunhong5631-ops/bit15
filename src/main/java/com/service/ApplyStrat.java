@@ -33,10 +33,14 @@ public class ApplyStrat {
     private Integer leaveOnGoodMultiplierTime;
     @Value("${strat.leaveOnGoodMultiplier}")
     private Double leaveOnGoodMultiplier;
+    @Value("${strat.priceToLeaveWhenHighTime}")
+    private Double priceToLeaveWhenHighTime;
     @Value("${strat.leaveOnBadMultiplierTime}")
     private Integer leaveOnBadMultiplierTime;
-    @Value("${strat.leaveOnBadMultiplier}")
-    private Double leaveOnBadMultiplier;
+    @Value("${strat.priceToLeaveWhenLowTime}")
+    private Double priceToLeaveWhenLowTime;
+    @Value("${strat.stopLossPercent}")
+    private Double stopLossPercent;
     @Value("${strat.yoloPriceToSpend}")
     private Integer yoloPriceToSpend;
     @Value("${strat.priceToSpend}")
@@ -120,38 +124,16 @@ public class ApplyStrat {
             baselinePrice = currentMarket.getFloor_strike();
             log.info("Setting the baseline price to ${}", baselinePrice);
         }
+        // if already bought, run safeguard function to prep selling
+        if (this.bought) {
+            log.info("yolo skipped - already bought - safe guarding this order");
+//            safeGuard();
+            return;
+        }
         yolo();
     }
 
-    // ─── Strategy Logic ───────────────────────────────────────────────────────
-//
-//    private void evaluateAndBuy(double price) {
-//        double percentDiff = ((price - baselinePrice) / baselinePrice) * 100;
-//        double priceDiff   = price - baselinePrice;
-//        double yesAsk = Double.parseDouble(currentMarket.getYes_ask_dollars());
-//        double noAsk = Double.parseDouble(currentMarket.getNo_ask_dollars());
-//        log.info("""
-//                ===== BTC PRICE ANALYSIS =====
-//                Baseline : ${%.2f}
-//                Current  : ${%.2f}
-//                Change   : ${%.2f}  ({%.4f}%%)
-//                Threshold: {%.4f}%%
-//                ==============================
-//                """, baselinePrice, price, priceDiff, Math.abs(percentDiff), buyPercentDiff);
-//
-//        if (Math.abs(percentDiff) <= buyPercentDiff) {
-//            log.info("No edge — skipping bet");
-//            return;
-//        }
-//
-//        String side = percentDiff > 0 ? "yes" : "no";
-//        log.info("Edge detected — buying {}", side);
-//        if (side.equals("yes")) {
-//            buy(currentMarket, "yes", (int) Math.floor(priceToSpend / yesAsk));
-//        } else {
-//            buy(currentMarket, "no", (int) Math.floor(priceToSpend/noAsk));
-//        }
-//    }
+    // ─── Strat ───────────────────────────────────────────────────────────────
     private void yolo() {
         double price = this.brtPrice;
         log.info("Current Market: {}", currentMarket);
@@ -165,10 +147,6 @@ public class ApplyStrat {
             log.info("Yolo skipped — price delta {} exceeds range {}", priceDelta, yoloPriceRange);
             return;
         }
-        if (this.bought) {
-            log.info("yolo skipped - already bought");
-            return;
-        }
         if (yesPayoutRatio > yoloMultiplier) {
             buy(currentMarket, "yes", (int) Math.floor(yoloPriceToSpend / yesAsk), currentMarket.getYes_ask_dollars());
             this.bought = true;
@@ -177,6 +155,15 @@ public class ApplyStrat {
             this.bought = true;
         }
     }
+//    private void earlyBird() {
+//        log.info("Current Market: {}", currentMarket);
+//        double price = this.brtPrice;
+//        if (Math.abs(price - baselinePrice) > 8000) {
+//            if ("placeHolderIstrue" && "payoutRatioisgreaterthan30percent") {
+//                buy();
+//            }
+//        }
+//    }
     // ─── Orders ───────────────────────────────────────────────────────────────
 
     private void buy(Market market, String side, Integer count, String price) {
@@ -241,29 +228,43 @@ public class ApplyStrat {
         currentOrder = null;
         log.info("Current order cleared");
     }
-//    private boolean shouldExit() {
-//        if (currentMarket == null || currentOrder == null) return false;
-//
-//        long   secondsLeft = currentMarket.getClose_time().toEpochSecond() - Instant.now().getEpochSecond();
-//        double yesPrice    = Double.parseDouble(currentOrder.getYesPriceDollars());
-//        double noPrice     = Double.parseDouble(currentOrder.getNoPriceDollars());
-//        boolean isYes      = "yes".equals(currentOrder.getOutcomeSide());
-//        double  spread     = isYes ? noPrice - yesPrice : yesPrice - noPrice;
-//
-//        // Cut loss — time is short and position is bad
-//        if (secondsLeft < leaveOnBadMultiplierTime && spread > leaveOnBadMultiplier) {
-//            log.warn("Cutting loss — {}s left, spread: {}", secondsLeft, spread);
-//            return true;
-//        }
-//
-//        // Take profit — enough time left and position is good
-//        if (secondsLeft > leaveOnGoodMultiplierTime && spread > leaveOnGoodMultiplier) {
-//            log.info("Taking profit — {}s left, spread: {}", secondsLeft, spread);
-//            return true;
-//        }
-//
-//        return false;
-//    }
+
+    //leaveOnBadMultiplierTime is set to 0 and leaveOnGoodMultiplierTime is set to 99999 cuz they are not applicable for now
+    private void safeGuard() {
+        if (currentMarket == null || currentOrder == null) return;
+        double price = this.brtPrice;
+        double priceDelta = Math.abs(price - baselinePrice);
+        long secondsLeft = currentMarket.getClose_time().toEpochSecond() - Instant.now().getEpochSecond();
+        boolean isYes = "yes".equalsIgnoreCase(currentOrder.getOutcomeSide());
+        double currentMarketPayout = isYes ? payoutRatio(Double.parseDouble(currentMarket.getYes_ask_dollars()))
+                : payoutRatio(Double.parseDouble(currentMarket.getNo_ask_dollars()));
+        double entryPrice = isYes
+                ? Double.parseDouble(currentOrder.getYesPriceDollars())
+                : Double.parseDouble(currentOrder.getNoPriceDollars());
+        double myPayout = payoutRatio(entryPrice);
+        log.info("SafeGuard — {}s left | ratio: {} | entry: {} | stopLoss: {}x",
+                secondsLeft, currentMarketPayout, entryPrice, myPayout - currentMarketPayout);
+        double percentReturn = ((currentMarketPayout - myPayout) / myPayout) * 100;
+        log.info("Current P/L: {}%", String.format("%.2f", percentReturn));
+        // If the time left is less than leaveOnBadMultiplierTime
+        // And if the price difference from the baseline price is greater than the priceToLeveWhenLowTime
+        // And my lost has exceeded the stopLostPercent
+        // sell immediately
+        if (secondsLeft < leaveOnBadMultiplierTime && priceDelta > priceToLeaveWhenLowTime && percentReturn < stopLossPercent) {
+            log.warn("Cutting loss — {}s left | ratio: {} | lost: {}",
+                    secondsLeft, currentMarketPayout, percentReturn);
+            sell();
+            return;
+        }
+        // If the time left is greater than leaveOnBadMultiplierTime
+        // And if the price difference is less than priceToLeaveWhenHighTime
+        // And my profit exceeded the leaveOnGoodMultiplier
+        // sell immediately
+        if (secondsLeft > leaveOnGoodMultiplierTime && priceDelta < priceToLeaveWhenHighTime && percentReturn > leaveOnGoodMultiplier) {
+            log.info("Taking profit — {}s left | ratio: {} | profit: {}", secondsLeft, currentMarketPayout, percentReturn);
+            sell();
+        }
+    }
     // ─── Helpers ──────────────────────────────────────────────────────────────
 
     private Market fetchCurrentMarket() {
@@ -275,20 +276,10 @@ public class ApplyStrat {
         }
         return res.getMarkets().getFirst();
     }
-//    private boolean hasActivePosition() {
-//        return currentMarket != null && currentOrder != null;
-//    }
 
     private double payoutRatio(Double askDollars) {
         return 1.0 / askDollars;
     }
-//    private Double getAveragePrice(){
-//        Double BTCPriceFromCMC = fetchCrypto.getBitcoinPriceFromCoinMarketCap();
-//        Double BTCPriceFromCoinBase = fetchCrypto.getBitcoinPriceFromCoinBase();
-//        Double BTCPriceFromKraken = fetchCrypto.getBitCoinPriceFromKraken();
-//        Double BTCPriceFromBitStamp = fetchCrypto.getBitCoinPriceFromBitstamp();
-//        return (BTCPriceFromCMC+ BTCPriceFromCoinBase + BTCPriceFromKraken + BTCPriceFromBitStamp ) / 4;
-//    }
     // ─── Future Strategies ────────────────────────────────────────────────────
 
     /**

@@ -18,12 +18,9 @@ import java.util.Locale;
 
 @Service
 public class KalshiService {
-
     private final WebClient kalshiWebClient;
-
     @Value("${betting.getEvent}")
     private String bettingGetEvent;
-
     @Value("${betting.createOrder}")
     private String createOrderPath;
 
@@ -33,7 +30,7 @@ public class KalshiService {
 
     public GetEventResponse getBTCEvent(String eventTicker) {
         return kalshiWebClient.get()
-                .uri(bettingGetEvent+ eventTicker)
+                .uri(bettingGetEvent + eventTicker)
                 .retrieve()
                 .onStatus(HttpStatusCode::is4xxClientError,
                         res -> res.bodyToMono(String.class)
@@ -47,12 +44,9 @@ public class KalshiService {
 
     public String latestBtc15MinEventTicker() {
         ZonedDateTime nowET = ZonedDateTime.now(ZoneId.of("America/New_York"));
-
         int minute = nowET.getMinute();
         int nextMinute = ((minute / 15) + 1) * 15;
-
         ZonedDateTime target;
-
         if (nextMinute == 60) {
             target = nowET.plusHours(1)
                     .withMinute(0)
@@ -63,14 +57,13 @@ public class KalshiService {
                     .withSecond(0)
                     .withNano(0);
         }
-
         String formattedDate = target.format(
                         DateTimeFormatter.ofPattern("yyMMMddHHmm")
                                 .withLocale(Locale.ENGLISH))
                 .toUpperCase();
-
         return "KXBTC15M-" + formattedDate;
     }
+
     public List<Market> getLastTenBtc15MinResults() {
         return kalshiWebClient.get()
                 .uri(uriBuilder -> uriBuilder
@@ -94,40 +87,16 @@ public class KalshiService {
                 .block();
     }
 
-
-//    public Order createOrder(CreateOrderRequest orderRequest) {
-//        return kalshiWebClient.post()
-//                .uri(createOrderPath)
-//                .bodyValue(orderRequest)
-//                .retrieve()
-//                .onStatus(HttpStatusCode::is4xxClientError,
-//                        res -> res.bodyToMono(String.class)
-//                                .map(body -> new RuntimeException("Order failed 4xx: " + body)))
-//                .bodyToMono(CreateOrderResponse.class)
-//                .map(CreateOrderResponse::getOrder)
-//                .block();
-//    }
-public Order createOrder(CreateOrderRequest orderRequest) {
-    // 👇 add this
-    try {
-        ObjectMapper mapper = new ObjectMapper();
-        mapper.setSerializationInclusion(JsonInclude.Include.NON_NULL);
-        System.out.println("=== ORDER REQUEST JSON ===");
-        System.out.println(mapper.writeValueAsString(orderRequest));
-        System.out.println("==========================");
-    } catch (Exception e) {
-        System.out.println("Could not serialize order request");
+    public Order createOrder(CreateOrderRequest orderRequest) {
+        return kalshiWebClient.post()
+                .uri(createOrderPath)
+                .bodyValue(orderRequest)
+                .retrieve()
+                .onStatus(HttpStatusCode::is4xxClientError,
+                        res -> res.bodyToMono(String.class)
+                                .map(body -> new RuntimeException("Order failed 4xx: " + body)))
+                .bodyToMono(CreateOrderResponse.class)
+                .map(CreateOrderResponse::getOrder)
+                .block();
     }
-
-    return kalshiWebClient.post()
-            .uri(createOrderPath)
-            .bodyValue(orderRequest)
-            .retrieve()
-            .onStatus(HttpStatusCode::is4xxClientError,
-                    res -> res.bodyToMono(String.class)
-                            .map(body -> new RuntimeException("Order failed 4xx: " + body)))
-            .bodyToMono(CreateOrderResponse.class)
-            .map(CreateOrderResponse::getOrder)
-            .block();
-}
 }
