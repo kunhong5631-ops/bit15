@@ -252,7 +252,6 @@ public class ApplyStrat {
         }
     }
 
-    private
     // ─── Helpers ──────────────────────────────────────────────────────────────
     private Market fetchCurrentMarket() {
         String eventTicker = kalshiService.latestBtc15MinEventTicker();
