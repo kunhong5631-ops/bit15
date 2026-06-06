@@ -10,11 +10,11 @@ import org.springframework.web.reactive.function.client.WebClient;
 
 @Service
 public class FetchCrypto {
-
     private final WebClient cmcwebClient;
     private final WebClient coinbaseWebClient;
     private final WebClient krakenWebClient;
     private final WebClient bitstampWebClient;
+
     public FetchCrypto(@Qualifier("cmcWebClient") WebClient cmcwebClient,
                        @Qualifier("coinBaseWebClient") WebClient coinbaseWebClient,
                        @Qualifier("krakenWebClient") WebClient krakenWebClient,
@@ -25,25 +25,23 @@ public class FetchCrypto {
         this.bitstampWebClient = bitstampWebClient;
     }
 
-
-    public Double getBitcoinPriceFromCoinMarketCap() {
+    public double getBitcoinPriceFromCoinMarketCap() {
         CoinMarketCapResponse response =
                 cmcwebClient.get()
                         .retrieve()
                         .bodyToMono(CoinMarketCapResponse.class)
                         .block();
-
         assert response != null;
         return response.getData().get("BTC").getQuote().getUSD().getPrice();
     }
 
-    public Double getBitcoinPriceFromCoinBase(){
+    public double getBitcoinPriceFromCoinBase() {
         CoinbasePriceResponse response = coinbaseWebClient.get().retrieve().bodyToMono(CoinbasePriceResponse.class).block();
         assert response != null;
         return Double.parseDouble(response.getData().getAmount());
     }
 
-    public Double getBitCoinPriceFromKraken(){
+    public double getBitCoinPriceFromKraken() {
         KrakenTickerResponse response = krakenWebClient.get()
                 .retrieve()
                 .bodyToMono(KrakenTickerResponse.class)
@@ -56,17 +54,24 @@ public class FetchCrypto {
                 .getPrice();
     }
 
-    public Double getBitCoinPriceFromBitstamp(){
-            BitstampTickerResponse response = bitstampWebClient.get()
-                    .retrieve()
-                    .bodyToMono(BitstampTickerResponse.class)
-                    .block();
-
-            if (response == null) {
-                throw new RuntimeException("Failed to fetch Bitstamp BTC price");
-            }
-
-            return Double.parseDouble(response.getLast());
+    public double getBitCoinPriceFromBitstamp() {
+        BitstampTickerResponse response = bitstampWebClient.get()
+                .retrieve()
+                .bodyToMono(BitstampTickerResponse.class)
+                .block();
+        if (response == null) {
+            throw new RuntimeException("Failed to fetch Bitstamp BTC price");
         }
+        return Double.parseDouble(response.getLast());
     }
+
+    public double[] fetchAll() {
+        return new double[]{
+                getBitcoinPriceFromCoinBase(),
+                getBitCoinPriceFromKraken(),
+                getBitCoinPriceFromBitstamp(),
+                getBitcoinPriceFromCoinMarketCap()
+        };
+    }
+}
 

@@ -20,31 +20,31 @@ public class ApplyStrat {
     private final KalshiService kalshiService;
     // ─── Config ───────────────────────────────────────────────────────────────
     @Value("${strat.buyPercentDiff}")
-    private Double buyPercentDiff;
+    private double buyPercentDiff;
     @Value("${strat.yoloPriceRange}")
-    private Integer yoloPriceRange;
+    private int yoloPriceRange;
     @Value("${strat.yoloMultiplier}")
-    private Double yoloMultiplier;
+    private double yoloMultiplier;
     @Value("${strat.longestYesStreak}")
-    private Integer longestYesStreak;
+    private int longestYesStreak;
     @Value("${strat.longestNoStreak}")
-    private Integer longestNoStreak;
+    private int longestNoStreak;
     @Value("${strat.leaveOnGoodMultiplierTime}")
-    private Integer leaveOnGoodMultiplierTime;
+    private int leaveOnGoodMultiplierTime;
     @Value("${strat.leaveOnGoodMultiplier}")
-    private Double leaveOnGoodMultiplier;
+    private double leaveOnGoodMultiplier;
     @Value("${strat.priceToLeaveWhenHighTime}")
-    private Double priceToLeaveWhenHighTime;
+    private double priceToLeaveWhenHighTime;
     @Value("${strat.leaveOnBadMultiplierTime}")
-    private Integer leaveOnBadMultiplierTime;
+    private int leaveOnBadMultiplierTime;
     @Value("${strat.priceToLeaveWhenLowTime}")
-    private Double priceToLeaveWhenLowTime;
+    private double priceToLeaveWhenLowTime;
     @Value("${strat.stopLossPercent}")
-    private Double stopLossPercent;
+    private double stopLossPercent;
     @Value("${strat.yoloPriceToSpend}")
-    private Integer yoloPriceToSpend;
+    private int yoloPriceToSpend;
     @Value("${strat.priceToSpend}")
-    private Integer priceToSpend;
+    private int priceToSpend;
     // ─── State ────────────────────────────────────────────────────────────────
     private volatile Double baselinePrice;
     private volatile Market currentMarket;
@@ -52,6 +52,8 @@ public class ApplyStrat {
     private volatile Double brtPrice;
     private volatile boolean bought = false;
     private volatile boolean priceReceived = false;
+    private volatile boolean bitcoinPriceFetchedFromOtherSource = false;
+    private volatile Double medianBitCoinPriceFromOtherSource;
     // ─── Scheduled Jobs ───────────────────────────────────────────────────────
 
     /**
@@ -66,45 +68,8 @@ public class ApplyStrat {
         }
         log.info("Quarter tick — baseline: ${}", baselinePrice);
         priceReceived = false;
+        bitcoinPriceFetchedFromOtherSource = false;
     }
-//    /** :05, :20, :35, :50 — evaluate and buy if conditions met */
-//    @Scheduled(cron = "${schedule.cron.offset}", zone = "${schedule.timezone}")
-//    public void runOnOffset() {
-//        if (baselinePrice == null || currentMarket == null) {
-//            log.warn("Offset tick skipped — baseline or market not ready");
-//            return;
-//        }
-//        Double price = getAveragePrice();
-//        currentMarket = fetchCurrentMarket();
-//        evaluateAndBuy(price);
-//    }
-//    /** Configurable interval — check if we should exit position */
-//    @Scheduled(cron = "${schedule.cron.safe-handle}", zone = "${schedule.timezone}")
-//    public void runSafeHandle() {
-//        Double BTCPriceFromCMC = fetchCrypto.getBitcoinPriceFromCoinMarketCap();
-//        Double BTCPriceFromCoinBase = fetchCrypto.getBitcoinPriceFromCoinBase();
-//        Double BTCPriceFromKraken = fetchCrypto.getBitCoinPriceFromKraken();
-//        Double BTCPriceFromBitStamp = fetchCrypto.getBitCoinPriceFromBitstamp();
-//        double[] prices = {
-//                BTCPriceFromCMC,
-//                BTCPriceFromCoinBase,
-//                BTCPriceFromKraken,
-//                BTCPriceFromBitStamp
-//        };
-//
-//        Arrays.sort(prices);
-//        double medianPrice = (prices[1] + prices[2]) / 2.0;
-//        double averagePrice = (BTCPriceFromCMC+ BTCPriceFromCoinBase + BTCPriceFromKraken + BTCPriceFromBitStamp ) / 4;
-//        System.out.println("Time: " + LocalDateTime.now() + " BTCPriceFromCMC: " + BTCPriceFromCMC);
-//        System.out.println("Time: " + LocalDateTime.now() + " BTCPriceFromCoinBase: " + BTCPriceFromCoinBase);
-//        System.out.println("Time: " + LocalDateTime.now() + " BTCPriceFromKraken: " + BTCPriceFromKraken);
-//        System.out.println("Time: " + LocalDateTime.now() + " BTCPriceFromBitStamp: " + BTCPriceFromBitStamp);
-//        System.out.println("Time: " + LocalDateTime.now() + " Average Price: " + averagePrice);
-//        System.out.println("Time: " + LocalDateTime.now() + " Medium Price: " + medianPrice);
-//        System.out.println("==================================================================");
-//        if (!hasActivePosition()) return;
-//        if (shouldExit()) sell(currentMarket, currentOrder.getOutcomeSide());
-//    }
 
     // :14:07 to 15 , :29:07 to 30, :44:07 to 45:, :59:07 to 60 — last-minute high-multiplier play //
     // priceReceived is placed to fix the below issue but the first interval i.e 14:07, 29:07 will be skipped - fix
@@ -116,6 +81,10 @@ public class ApplyStrat {
             return;
         }
         currentMarket = fetchCurrentMarket(); // fetch fresh market
+        if (!bitcoinPriceFetchedFromOtherSource) {
+            this.medianBitCoinPriceFromOtherSource = getMedianBitcoinPrice();
+            log.info("Fetched median Bitcoin price from external sources: {}", medianBitCoinPriceFromOtherSource);
+        }
         if (currentMarket == null) {
             log.info("Yolo skipped — market not found");
             return;
@@ -147,12 +116,24 @@ public class ApplyStrat {
             log.info("Yolo skipped — price delta {} exceeds range {}", priceDelta, yoloPriceRange);
             return;
         }
-        if (yesPayoutRatio > yoloMultiplier) {
+        if (yesPayoutRatio > yoloMultiplier && baselinePrice < medianBitCoinPriceFromOtherSource) {
             buy(currentMarket, "yes", (int) Math.floor(yoloPriceToSpend / yesAsk), currentMarket.getYes_ask_dollars());
             this.bought = true;
-        } else if (noPayoutRatio > yoloMultiplier) {
+        } else if (noPayoutRatio > yoloMultiplier && baselinePrice > medianBitCoinPriceFromOtherSource) {
             buy(currentMarket, "no", (int) Math.floor(yoloPriceToSpend / noAsk), currentMarket.getNo_ask_dollars());
             this.bought = true;
+        }
+    }
+
+    private double getMedianBitcoinPrice() {
+        double[] prices = fetchCrypto.fetchAll();
+        this.bitcoinPriceFetchedFromOtherSource = true;
+        Arrays.sort(prices);
+        int n = prices.length;
+        if (n % 2 == 0) {
+            return (prices[n / 2 - 1] + prices[n / 2]) / 2.0;
+        } else {
+            return prices[n / 2];
         }
     }
 //    private void earlyBird() {
