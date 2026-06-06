@@ -73,7 +73,6 @@ public class ApplyStrat {
 
     // :14:07 to 15 , :29:07 to 30, :44:07 to 45:, :59:07 to 60 — last-minute high-multiplier play //
     // priceReceived is placed to fix the below issue but the first interval i.e 14:07, 29:07 will be skipped - fix
-    // Edge case where brti price is from the last iteration, not good
     @Scheduled(cron = "${schedule.cron.yolo}", zone = "${schedule.timezone}")
     public void runYolo() {
         if (!priceReceived) {
@@ -120,6 +119,12 @@ public class ApplyStrat {
             buy(currentMarket, "yes", (int) Math.floor(yoloPriceToSpend / yesAsk), currentMarket.getYes_ask_dollars());
             this.bought = true;
         } else if (noPayoutRatio > yoloMultiplier && baselinePrice > medianBitCoinPriceFromOtherSource) {
+            buy(currentMarket, "no", (int) Math.floor(yoloPriceToSpend / noAsk), currentMarket.getNo_ask_dollars());
+            this.bought = true;
+        } else if (baselinePrice < medianBitCoinPriceFromOtherSource) {
+            buy(currentMarket, "yes", (int) Math.floor(yoloPriceToSpend / yesAsk), currentMarket.getYes_ask_dollars());
+            this.bought = true;
+        } else if (baselinePrice > medianBitCoinPriceFromOtherSource) {
             buy(currentMarket, "no", (int) Math.floor(yoloPriceToSpend / noAsk), currentMarket.getNo_ask_dollars());
             this.bought = true;
         }
@@ -246,8 +251,9 @@ public class ApplyStrat {
             sell();
         }
     }
-    // ─── Helpers ──────────────────────────────────────────────────────────────
 
+    private
+    // ─── Helpers ──────────────────────────────────────────────────────────────
     private Market fetchCurrentMarket() {
         String eventTicker = kalshiService.latestBtc15MinEventTicker();
         GetEventResponse res = kalshiService.getBTCEvent(eventTicker);
