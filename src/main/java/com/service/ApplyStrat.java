@@ -45,6 +45,8 @@ public class ApplyStrat {
     private int yoloPriceToSpend;
     @Value("${strat.priceToSpend}")
     private int priceToSpend;
+    @Value("${strat.slippageCents}")
+    private double slippageCents;
     // ─── State ────────────────────────────────────────────────────────────────
     private volatile Double baselinePrice;
     private volatile Market currentMarket;
@@ -115,6 +117,9 @@ public class ApplyStrat {
             log.info("Yolo skipped — price delta {} exceeds range {}", priceDelta, yoloPriceRange);
             return;
         }
+        // this kind of kills the high multiplier strat, need to figure out a way
+        // where if a buy was trigger only because of price range
+        // the algo will still want to keep looking at the multipliers and buy more if needed
         if (yesPayoutRatio > yoloMultiplier && baselinePrice < medianBitCoinPriceFromOtherSource) {
             buy(currentMarket, "yes", (int) Math.floor(yoloPriceToSpend / yesAsk), currentMarket.getYes_ask_dollars());
             this.bought = true;
@@ -156,9 +161,9 @@ public class ApplyStrat {
         CreateOrderRequest request = new CreateOrderRequest(market.getTicker(), side, "buy");
         request.setCount(count);
         if (side.equals("yes")) {
-            request.setYesPriceDollars(price);
+            request.setYesPriceDollars(toPriceWithSlippage(price));
         } else {
-            request.setNoPriceDollars(price);
+            request.setNoPriceDollars(toPriceWithSlippage(price));
         }
         currentOrder = kalshiService.createOrder(request);
         if (currentOrder == null) {
@@ -265,6 +270,11 @@ public class ApplyStrat {
 
     private double payoutRatio(Double askDollars) {
         return 1.0 / askDollars;
+    }
+
+    private String toPriceWithSlippage(String askDollars) {
+        double price = Math.min(Double.parseDouble(askDollars) + slippageCents, 0.98);
+        return String.format("%.4f", price);
     }
     // ─── Future Strategies ────────────────────────────────────────────────────
 
