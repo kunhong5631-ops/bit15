@@ -4,14 +4,15 @@ KAL_API_KEY
 
 KAL_PRIVATE_KEY_PATH
 
-Source .env
+CMC_API_KEY
 
-Remove all instances of
+Then run Source .env
 
-    @Value("${api.coinMarketCapUrlKey}")
-    private String cmcApiKey;
+Or use intelij and add the following enviromental variable to intelij's enviromental variable configuration 
 
-in WebClientConfig
+<img width="461" height="162" alt="image" src="https://github.com/user-attachments/assets/71475530-8e9c-4df2-a57d-f3ee0d51b9dc" />
+
+
 
 You can modify the following fields in the application.properties file
 
