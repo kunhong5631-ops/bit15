@@ -47,6 +47,8 @@ public class ApplyStrat {
     private int priceToSpend;
     @Value("${strat.slippageCents}")
     private double slippageCents;
+    @Value("${strat.tooLittleProfitToBeConsidered}")
+    private double tooLittleProfitToBeConsidered;
     // ─── State ────────────────────────────────────────────────────────────────
     private volatile Double baselinePrice;
     private volatile Market currentMarket;
@@ -120,16 +122,17 @@ public class ApplyStrat {
         // this kind of kills the high multiplier strat, need to figure out a way
         // where if a buy was trigger only because of price range
         // the algo will still want to keep looking at the multipliers and buy more if needed
+        // solve - only buy IF the profit exceeds some amount
         if (yesPayoutRatio > yoloMultiplier && baselinePrice < medianBitCoinPriceFromOtherSource) {
             buy(currentMarket, "yes", (int) Math.floor(yoloPriceToSpend / yesAsk), currentMarket.getYes_ask_dollars());
             this.bought = true;
         } else if (noPayoutRatio > yoloMultiplier && baselinePrice > medianBitCoinPriceFromOtherSource) {
             buy(currentMarket, "no", (int) Math.floor(yoloPriceToSpend / noAsk), currentMarket.getNo_ask_dollars());
             this.bought = true;
-        } else if (baselinePrice < medianBitCoinPriceFromOtherSource) {
+        } else if (baselinePrice < medianBitCoinPriceFromOtherSource && 1 - yesAsk > tooLittleProfitToBeConsidered) {
             buy(currentMarket, "yes", (int) Math.floor(yoloPriceToSpend / yesAsk), currentMarket.getYes_ask_dollars());
             this.bought = true;
-        } else if (baselinePrice > medianBitCoinPriceFromOtherSource) {
+        } else if (baselinePrice > medianBitCoinPriceFromOtherSource && 1 - noAsk > tooLittleProfitToBeConsidered) {
             buy(currentMarket, "no", (int) Math.floor(yoloPriceToSpend / noAsk), currentMarket.getNo_ask_dollars());
             this.bought = true;
         }
