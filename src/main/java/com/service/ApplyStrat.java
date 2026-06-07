@@ -120,35 +120,42 @@ public class ApplyStrat {
             log.info("Yolo skipped — price delta {} exceeds range {}", priceDelta, yoloPriceRange);
             return;
         }
+        if (yesPayoutRatio > yoloMultiplier) {
+            buy(currentMarket, "yes", (int) Math.floor(yoloPriceToSpend / yesAsk), currentMarket.getYes_ask_dollars());
+            this.bought = true;
+        } else if (noPayoutRatio > yoloMultiplier) {
+            buy(currentMarket, "no", (int) Math.floor(yoloPriceToSpend / noAsk), currentMarket.getNo_ask_dollars());
+            this.bought = true;
+        }
         // this kind of kills the high multiplier strat, need to figure out a way
         // where if a buy was trigger only because of price range
         // the algo will still want to keep looking at the multipliers and buy more if needed
         // solve - only buy IF the profit exceeds some amount
-        if (yesPayoutRatio > yoloMultiplier && baselinePrice < medianBitCoinPriceFromOtherSource) {
-            log.info("BUYING YES — high multiplier {}x > {}x threshold & baseline ${} below median ${}",
-                    yesPayoutRatio, yoloMultiplier, baselinePrice, medianBitCoinPriceFromOtherSource);
-            buy(currentMarket, "yes", (int) Math.floor(yoloPriceToSpend / yesAsk), currentMarket.getYes_ask_dollars());
-            this.bought = true;
-        } else if (noPayoutRatio > yoloMultiplier && baselinePrice > medianBitCoinPriceFromOtherSource) {
-            log.info("BUYING NO — high multiplier {}x > {}x threshold & baseline ${} above median ${}",
-                    noPayoutRatio, yoloMultiplier, baselinePrice, medianBitCoinPriceFromOtherSource);
-            buy(currentMarket, "no", (int) Math.floor(yoloPriceToSpend / noAsk), currentMarket.getNo_ask_dollars());
-            this.bought = true;
-        } else if (baselinePrice < medianBitCoinPriceFromOtherSource && 1 - yesAsk > tooLittleProfitToBeConsidered) {
-            log.info("BUYING YES — baseline ${} below median ${} & profit margin {} > {} min threshold",
-                    baselinePrice, medianBitCoinPriceFromOtherSource, 1 - yesAsk, tooLittleProfitToBeConsidered);
-            buy(currentMarket, "yes", (int) Math.floor(yoloPriceToSpend / yesAsk), currentMarket.getYes_ask_dollars());
-            this.bought = true;
-        } else if (baselinePrice > medianBitCoinPriceFromOtherSource && 1 - noAsk > tooLittleProfitToBeConsidered) {
-            log.info("BUYING NO — baseline ${} above median ${} & profit margin {} > {} min threshold",
-                    baselinePrice, medianBitCoinPriceFromOtherSource, 1 - noAsk, tooLittleProfitToBeConsidered);
-            buy(currentMarket, "no", (int) Math.floor(yoloPriceToSpend / noAsk), currentMarket.getNo_ask_dollars());
-            this.bought = true;
-        } else {
-            log.info("BUY skipped — yes: {}x | no: {}x | baseline: ${} | median: ${} | yes margin: {} | no margin: {}",
-                    yesPayoutRatio, noPayoutRatio, baselinePrice, medianBitCoinPriceFromOtherSource,
-                    1 - yesAsk, 1 - noAsk);
-        }
+//        if (yesPayoutRatio > yoloMultiplier && baselinePrice < medianBitCoinPriceFromOtherSource) {
+//            log.info("BUYING YES — high multiplier {}x > {}x threshold & baseline ${} below median ${}",
+//                    yesPayoutRatio, yoloMultiplier, baselinePrice, medianBitCoinPriceFromOtherSource);
+//            buy(currentMarket, "yes", (int) Math.floor(yoloPriceToSpend / yesAsk), currentMarket.getYes_ask_dollars());
+//            this.bought = true;
+//        } else if (noPayoutRatio > yoloMultiplier && baselinePrice > medianBitCoinPriceFromOtherSource) {
+//            log.info("BUYING NO — high multiplier {}x > {}x threshold & baseline ${} above median ${}",
+//                    noPayoutRatio, yoloMultiplier, baselinePrice, medianBitCoinPriceFromOtherSource);
+//            buy(currentMarket, "no", (int) Math.floor(yoloPriceToSpend / noAsk), currentMarket.getNo_ask_dollars());
+//            this.bought = true;
+//        } else if (baselinePrice < medianBitCoinPriceFromOtherSource && 1 - yesAsk > tooLittleProfitToBeConsidered) {
+//            log.info("BUYING YES — baseline ${} below median ${} & profit margin {} > {} min threshold",
+//                    baselinePrice, medianBitCoinPriceFromOtherSource, 1 - yesAsk, tooLittleProfitToBeConsidered);
+//            buy(currentMarket, "yes", (int) Math.floor(yoloPriceToSpend / yesAsk), currentMarket.getYes_ask_dollars());
+//            this.bought = true;
+//        } else if (baselinePrice > medianBitCoinPriceFromOtherSource && 1 - noAsk > tooLittleProfitToBeConsidered) {
+//            log.info("BUYING NO — baseline ${} above median ${} & profit margin {} > {} min threshold",
+//                    baselinePrice, medianBitCoinPriceFromOtherSource, 1 - noAsk, tooLittleProfitToBeConsidered);
+//            buy(currentMarket, "no", (int) Math.floor(yoloPriceToSpend / noAsk), currentMarket.getNo_ask_dollars());
+//            this.bought = true;
+//        } else {
+//            log.info("BUY skipped — yes: {}x | no: {}x | baseline: ${} | median: ${} | yes margin: {} | no margin: {}",
+//                    yesPayoutRatio, noPayoutRatio, baselinePrice, medianBitCoinPriceFromOtherSource,
+//                    1 - yesAsk, 1 - noAsk);
+//        }
     }
 
     private double getMedianBitcoinPrice() {
