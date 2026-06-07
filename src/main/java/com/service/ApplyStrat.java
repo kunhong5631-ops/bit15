@@ -124,22 +124,22 @@ public class ApplyStrat {
         // the algo will still want to keep looking at the multipliers and buy more if needed
         // solve - only buy IF the profit exceeds some amount
         if (yesPayoutRatio > yoloMultiplier && baselinePrice < medianBitCoinPriceFromOtherSource) {
-            log.info("BUY YES — high multiplier {}x > {}x threshold & baseline ${} below median ${}",
+            log.info("BUYING YES — high multiplier {}x > {}x threshold & baseline ${} below median ${}",
                     yesPayoutRatio, yoloMultiplier, baselinePrice, medianBitCoinPriceFromOtherSource);
             buy(currentMarket, "yes", (int) Math.floor(yoloPriceToSpend / yesAsk), currentMarket.getYes_ask_dollars());
             this.bought = true;
         } else if (noPayoutRatio > yoloMultiplier && baselinePrice > medianBitCoinPriceFromOtherSource) {
-            log.info("BUY NO — high multiplier {}x > {}x threshold & baseline ${} above median ${}",
+            log.info("BUYING NO — high multiplier {}x > {}x threshold & baseline ${} above median ${}",
                     noPayoutRatio, yoloMultiplier, baselinePrice, medianBitCoinPriceFromOtherSource);
             buy(currentMarket, "no", (int) Math.floor(yoloPriceToSpend / noAsk), currentMarket.getNo_ask_dollars());
             this.bought = true;
         } else if (baselinePrice < medianBitCoinPriceFromOtherSource && 1 - yesAsk > tooLittleProfitToBeConsidered) {
-            log.info("BUY YES — baseline ${} below median ${} & profit margin {} > {} min threshold",
+            log.info("BUYING YES — baseline ${} below median ${} & profit margin {} > {} min threshold",
                     baselinePrice, medianBitCoinPriceFromOtherSource, 1 - yesAsk, tooLittleProfitToBeConsidered);
             buy(currentMarket, "yes", (int) Math.floor(yoloPriceToSpend / yesAsk), currentMarket.getYes_ask_dollars());
             this.bought = true;
         } else if (baselinePrice > medianBitCoinPriceFromOtherSource && 1 - noAsk > tooLittleProfitToBeConsidered) {
-            log.info("BUY NO — baseline ${} above median ${} & profit margin {} > {} min threshold",
+            log.info("BUYING NO — baseline ${} above median ${} & profit margin {} > {} min threshold",
                     baselinePrice, medianBitCoinPriceFromOtherSource, 1 - noAsk, tooLittleProfitToBeConsidered);
             buy(currentMarket, "no", (int) Math.floor(yoloPriceToSpend / noAsk), currentMarket.getNo_ask_dollars());
             this.bought = true;
@@ -189,7 +189,7 @@ public class ApplyStrat {
         String priceDollars = side.equals("yes")
                 ? currentOrder.getYesPriceDollars()
                 : currentOrder.getNoPriceDollars();
-        log.info("BUY {} | ticker: {} | filled: {} | price: ${}",
+        log.info("Bought {} | ticker: {} | filled: {} | price: ${}",
                 currentOrder.getOutcomeSide(),
                 currentOrder.getTicker(),
                 currentOrder.getFillCountFp(),
