@@ -77,7 +77,8 @@ public class ApplyStrat {
 
     // :14:07 to 15 , :29:07 to 30, :44:07 to 45:, :59:07 to 60 — last-minute high-multiplier play //
     // priceReceived is placed to fix the below issue but the first interval i.e 14:07, 29:07 will be skipped - fix
-    @Scheduled(cron = "${schedule.cron.yolo}", zone = "${schedule.timezone}")
+    @Scheduled(cron = "${schedule.cron.window-first}", zone = "${schedule.timezone}")
+    @Scheduled(cron = "${schedule.cron.window-second}", zone = "${schedule.timezone}")
     public void runYolo() {
         if (!priceReceived) {
             log.info("Yolo skipped — BRT price not yet received");
