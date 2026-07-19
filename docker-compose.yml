@@ -1,0 +1,32 @@
+services:
+  bit15-15min:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: bit15-15min
+    ports:
+      - "8081:8080"
+    environment:
+      SPRING_PROFILES_ACTIVE: fifteen-min
+      KAL_API_KEY: ${KAL_API_KEY}
+      KAL_PRIVATE_KEY_PATH: /app/keys/kalshi_private_key.pem
+      CMC_API_KEY: ${CMC_API_KEY}
+    volumes:
+      - ./keys:/app/keys:ro
+    restart: unless-stopped
+
+  bit15-1hour:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: bit15-1hour
+    ports:
+      - "8082:8080"
+    environment:
+      SPRING_PROFILES_ACTIVE: one-hour
+      KAL_API_KEY: ${KAL_API_KEY}
+      KAL_PRIVATE_KEY_PATH: /app/keys/kalshi_private_key.pem
+      CMC_API_KEY: ${CMC_API_KEY}
+    volumes:
+      - ./keys:/app/keys:ro
+    restart: unless-stopped

@@ -17,10 +17,8 @@
 //
 //@ExtendWith(MockitoExtension.class)
 //class ApplyStratTest {
-//
 //    @Mock
 //    private FetchCrypto fetchCrypto;
-//
 //    @InjectMocks
 //    private ApplyStrat applyStrat;
 //
@@ -36,7 +34,6 @@
 //        when(fetchCrypto.getBitcoinPrice())
 //                .thenReturn(67000.0)   // first call → quarter job
 //                .thenReturn(67400.0);  // second call → offset job (+0.6%, above 0.5% threshold)
-//
 //        applyStrat.runOnQuarter(); // sets offsetPrice = 67000
 //        applyStrat.runOnOffset();  // compares 67400 vs 67000 → buy yes
 //    }
@@ -46,7 +43,6 @@
 //        when(fetchCrypto.getBitcoinPrice())
 //                .thenReturn(67000.0)
 //                .thenReturn(67050.0);  // +0.07%, below threshold
-//
 //        applyStrat.runOnQuarter();
 //        applyStrat.runOnOffset();  // should print "No room to flex"
 //    }
@@ -56,24 +52,21 @@
 //        when(fetchCrypto.getBitcoinPrice())
 //                .thenReturn(67000.0)
 //                .thenReturn(66500.0);  // -0.75%, negative diff
-//
 //        applyStrat.runOnQuarter();
 //        applyStrat.runOnOffset();  // percentDiff is negative → buy no
 //    }
+//
 //    @Test
 //    void testWithRealHistoricalData() throws Exception {
 //        ObjectMapper mapper = new ObjectMapper();
 //        File file = new ClassPathResource("btc_1day.json").getFile();
 //        JsonNode prices = mapper.readTree(file).get("prices");
-//
 //        // Simulate a quarter/offset pair using real consecutive prices
 //        double quarterPrice = prices.get(0).get(1).asDouble();
-//        double offsetPrice  = prices.get(1).get(1).asDouble(); // next interval
-//
+//        double offsetPrice = prices.get(1).get(1).asDouble(); // next interval
 //        when(fetchCrypto.getBitcoinPrice())
 //                .thenReturn(quarterPrice)
 //                .thenReturn(offsetPrice);
-//
 //        applyStrat.runOnQuarter();
 //        applyStrat.runOnOffset();
 //    }

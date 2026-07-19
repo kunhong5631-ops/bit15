@@ -1,7 +1,9 @@
 package com.service;
 
+import com.Interface.PriceUpdatable;
 import com.model.kalshi.*;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Profile;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import lombok.RequiredArgsConstructor;
@@ -14,8 +16,9 @@ import java.util.List;
 
 @Slf4j
 @Service
+@Profile("fifteen-min")
 @RequiredArgsConstructor
-public class ApplyStrat {
+public class ApplyStrat implements PriceUpdatable {
     private final FetchCrypto fetchCrypto;
     private final KalshiService kalshiService;
     // ─── Config ───────────────────────────────────────────────────────────────
@@ -85,10 +88,6 @@ public class ApplyStrat {
             return;
         }
         currentMarket = fetchCurrentMarket(); // fetch fresh market
-        if (!bitcoinPriceFetchedFromOtherSource) {
-            this.medianBitCoinPriceFromOtherSource = getMedianBitcoinPrice();
-            log.info("Fetched median Bitcoin price from external sources: {}", medianBitCoinPriceFromOtherSource);
-        }
         if (currentMarket == null) {
             log.info("Yolo skipped — market not found");
             return;
@@ -127,35 +126,6 @@ public class ApplyStrat {
             buy(currentMarket, "no", (int) Math.floor(yoloPriceToSpend / noAsk), currentMarket.getNo_ask_dollars());
             this.bought = true;
         }
-        // this kind of kills the high multiplier strat, need to figure out a way
-        // where if a buy was trigger only because of price range
-        // the algo will still want to keep looking at the multipliers and buy more if needed
-        // solve - only buy IF the profit exceeds some amount
-//        if (yesPayoutRatio > yoloMultiplier && baselinePrice < medianBitCoinPriceFromOtherSource) {
-//            log.info("BUYING YES — high multiplier {}x > {}x threshold & baseline ${} below median ${}",
-//                    yesPayoutRatio, yoloMultiplier, baselinePrice, medianBitCoinPriceFromOtherSource);
-//            buy(currentMarket, "yes", (int) Math.floor(yoloPriceToSpend / yesAsk), currentMarket.getYes_ask_dollars());
-//            this.bought = true;
-//        } else if (noPayoutRatio > yoloMultiplier && baselinePrice > medianBitCoinPriceFromOtherSource) {
-//            log.info("BUYING NO — high multiplier {}x > {}x threshold & baseline ${} above median ${}",
-//                    noPayoutRatio, yoloMultiplier, baselinePrice, medianBitCoinPriceFromOtherSource);
-//            buy(currentMarket, "no", (int) Math.floor(yoloPriceToSpend / noAsk), currentMarket.getNo_ask_dollars());
-//            this.bought = true;
-//        } else if (baselinePrice < medianBitCoinPriceFromOtherSource && 1 - yesAsk > tooLittleProfitToBeConsidered) {
-//            log.info("BUYING YES — baseline ${} below median ${} & profit margin {} > {} min threshold",
-//                    baselinePrice, medianBitCoinPriceFromOtherSource, 1 - yesAsk, tooLittleProfitToBeConsidered);
-//            buy(currentMarket, "yes", (int) Math.floor(yoloPriceToSpend / yesAsk), currentMarket.getYes_ask_dollars());
-//            this.bought = true;
-//        } else if (baselinePrice > medianBitCoinPriceFromOtherSource && 1 - noAsk > tooLittleProfitToBeConsidered) {
-//            log.info("BUYING NO — baseline ${} above median ${} & profit margin {} > {} min threshold",
-//                    baselinePrice, medianBitCoinPriceFromOtherSource, 1 - noAsk, tooLittleProfitToBeConsidered);
-//            buy(currentMarket, "no", (int) Math.floor(yoloPriceToSpend / noAsk), currentMarket.getNo_ask_dollars());
-//            this.bought = true;
-//        } else {
-//            log.info("BUY skipped — yes: {}x | no: {}x | baseline: ${} | median: ${} | yes margin: {} | no margin: {}",
-//                    yesPayoutRatio, noPayoutRatio, baselinePrice, medianBitCoinPriceFromOtherSource,
-//                    1 - yesAsk, 1 - noAsk);
-//        }
     }
 
     private double getMedianBitcoinPrice() {
@@ -299,18 +269,13 @@ public class ApplyStrat {
         double price = Math.min(Double.parseDouble(askDollars) + slippageCents, 0.98);
         return String.format("%.4f", price);
     }
-    // ─── Future Strategies ────────────────────────────────────────────────────
 
-    /**
-     * Bet against a streak longer than the historic max
-     */
-//    private boolean streakContrarian(List<Market> history) {
-//        // TODO: count consecutive yes/no, bet opposite if > longestYesStreak / longestNoStreak
-//        return false;
-//    }
+    // update Latest Price
     public void updateBrtiPrice(Double price) {
         this.brtPrice = price;
         this.priceReceived = true;
         log.info("BRTI price updated: ${}", price);
     }
+    // ─── Future Strategies ────────────────────────────────────────────────────
+
 }

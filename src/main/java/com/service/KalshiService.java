@@ -1,9 +1,6 @@
 package com.service;
 
-import com.fasterxml.jackson.annotation.JsonInclude;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.model.kalshi.*;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.*;
@@ -62,6 +59,19 @@ public class KalshiService {
                                 .withLocale(Locale.ENGLISH))
                 .toUpperCase();
         return "KXBTC15M-" + formattedDate;
+    }
+
+    public String latestBtc1HourEventTicker() {
+        ZonedDateTime nowET = ZonedDateTime.now(ZoneId.of("America/New_York"));
+        ZonedDateTime target = nowET.plusHours(1)
+                .withMinute(0)
+                .withSecond(0)
+                .withNano(0);
+        String formattedDate = target.format(
+                        DateTimeFormatter.ofPattern("yyMMMddHH")
+                                .withLocale(Locale.ENGLISH))
+                .toUpperCase();
+        return "KXBTCD-" + formattedDate;
     }
 
     public List<Market> getLastTenBtc15MinResults() {

@@ -19,7 +19,6 @@
 //
 //@ExtendWith(MockitoExtension.class)
 //class KalshiServiceTest {
-//
 //    private static MockWebServer mockWebServer;
 //    private KalshiService kalshiService;
 //
@@ -39,16 +38,17 @@
 //        WebClient webClient = WebClient.builder()
 //                .baseUrl(mockWebServer.url("/").toString())
 //                .build();
-//
 //        kalshiService = new KalshiService(webClient);
-//
 //        // inject @Value fields
-//        ReflectionTestUtils.setField(kalshiService, "bettingGetEvent",  "/events/");
-//        ReflectionTestUtils.setField(kalshiService, "createOrderPath",  "/portfolio/orders");
-//        ReflectionTestUtils.setField(kalshiService, "apiKeyId",         "test-key-id");
+//        ReflectionTestUtils.setField(kalshiService, "bettingGetEvent", "/events/");
+//        ReflectionTestUtils.setField(kalshiService, "createOrderPath", "/portfolio/orders");
 //    }
-//
 //    // ─── getBTCEvent ──────────────────────────────────────────────────────────
+/// /    @Test
+/// /    void getBTCOneHourEventTicker() {
+/// /        String test = kalshiService.latestBtc1HourEventTicker();
+/// /        System.out.println(test);
+/// /    }
 //
 //    @Test
 //    void getBTCEvent_success_returnsEvent() {
@@ -70,9 +70,7 @@
 //                          ]
 //                        }
 //                        """));
-//
 //        GetEventResponse response = kalshiService.getBTCEvent("KXBTC15M-26MAY281345");
-//
 //        assertThat(response).isNotNull();
 //        assertThat(response.getEvent().getEvent_ticker()).isEqualTo("KXBTC15M-26MAY281345");
 //        assertThat(response.getMarkets()).hasSize(1);
@@ -87,7 +85,6 @@
 //                .setBody("""
 //                        { "error": "event not found" }
 //                        """));
-//
 //        assertThatThrownBy(() -> kalshiService.getBTCEvent("KXBTC15M-INVALID"))
 //                .isInstanceOf(RuntimeException.class)
 //                .hasMessageContaining("Kalshi 4xx");
@@ -101,12 +98,10 @@
 //                .setBody("""
 //                        { "error": "internal server error" }
 //                        """));
-//
 //        assertThatThrownBy(() -> kalshiService.getBTCEvent("KXBTC15M-26MAY281345"))
 //                .isInstanceOf(RuntimeException.class)
 //                .hasMessageContaining("Kalshi 5xx");
 //    }
-//
 //    // ─── latestBtc15MinEventTicker ────────────────────────────────────────────
 //
 //    @Test
@@ -119,14 +114,12 @@
 //
 //    @Test
 //    void latestBtc15MinEventTicker_minuteIsAlwaysOnQuarter() {
-//        String ticker  = kalshiService.latestBtc15MinEventTicker();
+//        String ticker = kalshiService.latestBtc15MinEventTicker();
 //        // last 4 chars are HHMM — extract MM
 //        String minutes = ticker.substring(ticker.length() - 2);
-//        int    mm      = Integer.parseInt(minutes);
-//
+//        int mm = Integer.parseInt(minutes);
 //        assertThat(mm).isIn(0, 15, 30, 45);
 //    }
-//
 //    // ─── getLastTenBtc15MinResults ────────────────────────────────────────────
 //
 //    @Test
@@ -143,9 +136,7 @@
 //                          "cursor": ""
 //                        }
 //                        """));
-//
 //        List<Market> markets = kalshiService.getLastTenBtc15MinResults();
-//
 //        assertThat(markets).hasSize(2);
 //        assertThat(markets.get(0).getResult()).isEqualTo("up");
 //        assertThat(markets.get(1).getResult()).isEqualTo("down");
@@ -159,12 +150,9 @@
 //                .setBody("""
 //                        { "markets": [], "cursor": "" }
 //                        """));
-//
 //        List<Market> markets = kalshiService.getLastTenBtc15MinResults();
-//
 //        assertThat(markets).isEmpty();
 //    }
-//
 //    // ─── createOrder ──────────────────────────────────────────────────────────
 //
 //    @Test
@@ -185,13 +173,10 @@
 //                          }
 //                        }
 //                        """));
-//
 //        CreateOrderRequest request = new CreateOrderRequest(
 //                "KXBTC15M-26MAY281345-T50000", "yes", "buy"
 //        );
-//
 //        Order order = kalshiService.createOrder(request);
-//
 //        assertThat(order).isNotNull();
 //        assertThat(order.getOrderId()).isEqualTo("abc-123");
 //        assertThat(order.getStatus()).isEqualTo("filled");
@@ -205,16 +190,13 @@
 //                .setBody("""
 //                        { "error": "insufficient balance" }
 //                        """));
-//
 //        CreateOrderRequest request = new CreateOrderRequest(
 //                "KXBTC15M-26MAY281345-T50000", "yes", "buy"
 //        );
-//
 //        assertThatThrownBy(() -> kalshiService.createOrder(request))
 //                .isInstanceOf(RuntimeException.class)
 //                .hasMessageContaining("Order failed 4xx");
 //    }
-//
 //    // ─── getEventOrder ────────────────────────────────────────────────────────
 //
 //    @Test
@@ -231,9 +213,7 @@
 //                          }
 //                        }
 //                        """));
-//
 //        Order order = kalshiService.getEventOrder("abc-123");
-//
 //        assertThat(order).isNotNull();
 //        assertThat(order.getOrderId()).isEqualTo("abc-123");
 //        assertThat(order.getStatus()).isEqualTo("filled");
@@ -247,7 +227,6 @@
 //                .setBody("""
 //                        { "error": "order not found" }
 //                        """));
-//
 //        assertThatThrownBy(() -> kalshiService.getEventOrder("bad-id"))
 //                .isInstanceOf(RuntimeException.class);
 //    }
