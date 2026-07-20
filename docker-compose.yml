@@ -9,7 +9,7 @@ services:
     environment:
       SPRING_PROFILES_ACTIVE: fifteen-min
       KAL_API_KEY: ${KAL_API_KEY}
-      KAL_PRIVATE_KEY_PATH: /app/keys/kalshi_private_key.pem
+      KAL_PRIVATE_KEY_PATH: /app/keys/kalshi-private-key.pem
       CMC_API_KEY: ${CMC_API_KEY}
     volumes:
       - ./keys:/app/keys:ro
@@ -25,7 +25,7 @@ services:
     environment:
       SPRING_PROFILES_ACTIVE: one-hour
       KAL_API_KEY: ${KAL_API_KEY}
-      KAL_PRIVATE_KEY_PATH: /app/keys/kalshi_private_key.pem
+      KAL_PRIVATE_KEY_PATH: /app/keys/kalshi-private-key.pem
       CMC_API_KEY: ${CMC_API_KEY}
     volumes:
       - ./keys:/app/keys:ro
