@@ -111,6 +111,8 @@ public class ApplyStrat implements PriceUpdatable {
         log.info("Current Market: {}", currentMarket);
         double yesAsk = Double.parseDouble(currentMarket.getYes_ask_dollars());
         double noAsk = Double.parseDouble(currentMarket.getNo_ask_dollars());
+        double yesPriceWithSlippage = toPriceWithSlippage(yesAsk);
+        double noPriceWithSlippage = toPriceWithSlippage(noAsk);
         double yesPayoutRatio = payoutRatio(yesAsk);
         double noPayoutRatio = payoutRatio(noAsk);
         double priceDelta = Math.abs(price - baselinePrice);
@@ -120,10 +122,10 @@ public class ApplyStrat implements PriceUpdatable {
             return;
         }
         if (yesPayoutRatio > yoloMultiplier) {
-            buy(currentMarket, "yes", (int) Math.floor(yoloPriceToSpend / yesAsk), currentMarket.getYes_ask_dollars());
+            buy(currentMarket, "yes", (int) Math.floor(yoloPriceToSpend / yesPriceWithSlippage), currentMarket.getYes_ask_dollars());
             this.bought = true;
         } else if (noPayoutRatio > yoloMultiplier) {
-            buy(currentMarket, "no", (int) Math.floor(yoloPriceToSpend / noAsk), currentMarket.getNo_ask_dollars());
+            buy(currentMarket, "no", (int) Math.floor(yoloPriceToSpend / noPriceWithSlippage), currentMarket.getNo_ask_dollars());
             this.bought = true;
         }
     }
@@ -154,9 +156,9 @@ public class ApplyStrat implements PriceUpdatable {
         CreateOrderRequest request = new CreateOrderRequest(market.getTicker(), side, "buy");
         request.setCount(count);
         if (side.equals("yes")) {
-            request.setYesPriceDollars(toPriceWithSlippage(price));
+            request.setYesPriceDollars(price);
         } else {
-            request.setNoPriceDollars(toPriceWithSlippage(price));
+            request.setNoPriceDollars(price);
         }
         currentOrder = kalshiService.createOrder(request);
         if (currentOrder == null) {
@@ -265,10 +267,10 @@ public class ApplyStrat implements PriceUpdatable {
         return 1.0 / askDollars;
     }
 
-    private String toPriceWithSlippage(String askDollars) {
-        double price = Math.min(Double.parseDouble(askDollars) + slippageCents, 0.98);
-        return String.format("%.4f", price);
+    private double toPriceWithSlippage(double askDollars) {
+        return Math.min(askDollars + slippageCents, 0.98);
     }
+
 
     // update Latest Price
     public void updateBrtiPrice(Double price) {
