@@ -97,7 +97,7 @@ public class KalshiService {
                 .block();
     }
 
-    public Order createOrder(CreateOrderRequest orderRequest) {
+    public CreateOrderV2Response createOrder(CreateOrderV2Request orderRequest) {
         return kalshiWebClient.post()
                 .uri(createOrderPath)
                 .bodyValue(orderRequest)
@@ -105,8 +105,7 @@ public class KalshiService {
                 .onStatus(HttpStatusCode::is4xxClientError,
                         res -> res.bodyToMono(String.class)
                                 .map(body -> new RuntimeException("Order failed 4xx: " + body)))
-                .bodyToMono(CreateOrderResponse.class)
-                .map(CreateOrderResponse::getOrder)
+                .bodyToMono(CreateOrderV2Response.class)
                 .block();
     }
 }

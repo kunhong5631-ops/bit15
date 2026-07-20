@@ -8,7 +8,7 @@ import lombok.Setter;
 @Getter
 @Setter
 @JsonInclude(JsonInclude.Include.NON_NULL)
-public class CreateOrderRequest {
+public class CreateOrderV2Request {
 
     @JsonProperty("ticker")
     private String ticker;                      // required
@@ -49,7 +49,7 @@ public class CreateOrderRequest {
     @JsonProperty("exchange_index")
     private Integer exchangeIndex;
 
-    public CreateOrderRequest(String ticker, String side, String count, String price) {
+    public CreateOrderV2Request(String ticker, String side, String count, String price) {
         this.ticker = ticker;
         this.side = side;
         this.count = count;
