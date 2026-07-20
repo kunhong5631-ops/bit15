@@ -58,6 +58,7 @@ public class ApplyStrat {
     private volatile boolean priceReceived = false;
     private volatile boolean bitcoinPriceFetchedFromOtherSource = false;
     private volatile Double medianBitCoinPriceFromOtherSource;
+    private OpenPosition currentPosition;
     // ─── Scheduled Jobs ───────────────────────────────────────────────────────
 
     /**
@@ -183,66 +184,46 @@ public class ApplyStrat {
     // ─── Orders ───────────────────────────────────────────────────────────────
 
     private void buy(Market market, String side, Integer count, String price) {
-        CreateOrderRequest request = new CreateOrderRequest(market.getTicker(), side, "buy");
-        request.setCount(count);
-        if (side.equals("yes")) {
-            request.setYesPriceDollars(price);
-        } else {
-            request.setNoPriceDollars(price);
-        }
-        currentOrder = kalshiService.createOrder(request);
-        if (currentOrder == null) {
+        CreateOrderV2Request request = toV2Order(market.getTicker(), side, "buy", count, price);
+        CreateOrderV2Response response = kalshiService.createOrder(request);
+        if (response == null) {
             log.error("Order failed — null response for {} {} x{}", side, market.getTicker(), count);
             return;
         }
-        // ─── unified log — works for both yes and no ──────────────────────────
-        String priceDollars = side.equals("yes")
-                ? currentOrder.getYesPriceDollars()
-                : currentOrder.getNoPriceDollars();
-        log.info("Bought {} | ticker: {} | filled: {} | price: ${}",
-                currentOrder.getOutcomeSide(),
-                currentOrder.getTicker(),
-                currentOrder.getFillCountFp(),
-                priceDollars
+        currentPosition = new OpenPosition(market.getTicker(), side, response);
+
+        log.info("Bought {} | ticker: {} | filled: {} | avgPrice: ${}",
+                side,
+                market.getTicker(),
+                response.getFillCount(),
+                response.getAverageFillPrice()
         );
     }
 
     private void sell() {
-        if (currentOrder == null) {
-            log.warn("SELL skipped - currentOrder is null");
+        if (currentPosition == null) {
+            log.warn("SELL skipped - currentPosition is null");
             return;
         }
-        double filledContracts = Double.parseDouble(currentOrder.getFillCountFp());
-        log.info("Order details | fillCountFp={} | remainingCountFp={} | status={}",
-                currentOrder.getFillCountFp(),
-                currentOrder.getRemainingCountFp(),
-                currentOrder.getStatus()
-        );
+        double filledContracts = Double.parseDouble(currentPosition.getOrderResponse().getFillCount());
         log.info("Preparing SELL order | ticker={} | outcomeSide={} | filledContracts={} | orderId={}",
-                currentOrder.getTicker(),
-                currentOrder.getOutcomeSide(),
+                currentPosition.getTicker(),
+                currentPosition.getOutcomeSide(),
                 filledContracts,
-                currentOrder.getOrderId()
+                currentPosition.getOrderResponse().getOrderId());
+
+        CreateOrderV2Request request = toV2Order(
+                currentPosition.getTicker(),
+                currentPosition.getOutcomeSide(),
+                "sell",
+                (int) filledContracts,
+                currentPosition.getOrderResponse().getAverageFillPrice()   // exit at your own fill price, or fetch current market price
         );
-        CreateOrderRequest request = new CreateOrderRequest(
-                currentOrder.getTicker(),
-                currentOrder.getOutcomeSide(),
-                "sell"
-        );
-        request.setCount((int) filledContracts);
-        log.info("Submitting SELL | ticker={} | side={} | count={}",
-                request.getTicker(),
-                request.getSide(),
-                request.getCount()
-        );
+
         kalshiService.createOrder(request);
-        log.info("SELL submitted successfully | ticker={} | side={} | count={}",
-                request.getTicker(),
-                request.getSide(),
-                request.getCount()
-        );
-        currentOrder = null;
-        log.info("Current order cleared");
+        log.info("SELL submitted | ticker={} | side={} | count={}",
+                request.getTicker(), request.getSide(), request.getCount());
+        currentPosition = null;
     }
 
     //leaveOnBadMultiplierTime is set to 0 and leaveOnGoodMultiplierTime is set to 99999 cuz they are not applicable for now
@@ -299,6 +280,29 @@ public class ApplyStrat {
 
     private double toPriceWithSlippage(double askDollars) {
         return Math.min(askDollars + slippageCents, 0.98);
+    }
+    private CreateOrderV2Request toV2Order(String ticker, String yesNoSide, String buySell, int count, String priceDollars) {
+        boolean isBid = (yesNoSide.equals("yes") && buySell.equals("buy"))
+                || (yesNoSide.equals("no")  && buySell.equals("sell"));
+
+        String v2Side = isBid ? "bid" : "ask";
+        String v2Price = yesNoSide.equals("yes") ? priceDollars : oneMinus(priceDollars);
+
+        CreateOrderV2Request req = new CreateOrderV2Request(
+                ticker, v2Side, String.format("%.2f", (double) count), v2Price);
+        req.setClientOrderId(java.util.UUID.randomUUID().toString());
+        req.setTimeInForce("good_till_canceled");
+        req.setSelfTradePreventionType("taker_at_cross");
+        req.setSubaccount(0);
+        req.setExchangeIndex(0);
+        return req;
+    }
+
+    private String oneMinus(String priceDollars) {
+        java.math.BigDecimal price = new java.math.BigDecimal(priceDollars);
+        return java.math.BigDecimal.ONE.subtract(price)
+                .setScale(4, java.math.RoundingMode.HALF_UP)
+                .toPlainString();
     }
 
     // ─── Future Strategies ────────────────────────────────────────────────────
