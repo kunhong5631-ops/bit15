@@ -39,6 +39,7 @@ public class ApplyStrat2 implements PriceUpdatable {
     private volatile Double brtPrice;
     private volatile boolean bought = false;
     private volatile boolean priceReceived = false;
+    private OpenPosition currentPosition;
 
     /**
      * Logs the active config once at startup - useful for confirming the right
@@ -103,6 +104,8 @@ public class ApplyStrat2 implements PriceUpdatable {
         log.debug("Closest market selected — ticker: {} | strike: {}", market.getTicker(), market.getFloor_strike());
         double yesAsk = Double.parseDouble(market.getYes_ask_dollars());
         double noAsk = Double.parseDouble(market.getNo_ask_dollars());
+        double yesPriceWithSlippage = toPriceWithSlippage(yesAsk);
+        double noPriceWithSlippage = toPriceWithSlippage(noAsk);
         Double sigma = volatilityEstimator.sigmaPerSqrtSecond();
         if (sigma == null) {
             log.info("Yolo skipped — not enough vol data yet ({} ticks)", volatilityEstimator.tickCount());
@@ -135,12 +138,12 @@ public class ApplyStrat2 implements PriceUpdatable {
                 noAsk, String.format("%.2f", noPayoutRatio), String.format("%.3f", noEdge));
         // pick whichever side has the bigger edge, not just "whichever check runs first"
         if (yesEdge > minEdge && yesEdge >= noEdge) {
-            log.info("Decision: BUY YES — edge {} clears minEdge {} (noEdge was {})", yesEdge, minEdge, noEdge);
-            buy(market, "yes", (int) Math.floor(yoloPriceToSpend / yesAsk), market.getYes_ask_dollars());
+            buy(market, "yes", (int) Math.floor(yoloPriceToSpend / yesPriceWithSlippage),
+                    String.format("%.4f", yesPriceWithSlippage));
             this.bought = true;
         } else if (noEdge > minEdge && noEdge > yesEdge) {
-            log.info("Decision: BUY NO — edge {} clears minEdge {} (yesEdge was {})", noEdge, minEdge, yesEdge);
-            buy(market, "no", (int) Math.floor(yoloPriceToSpend / noAsk), market.getNo_ask_dollars());
+            buy(market, "no", (int) Math.floor(yoloPriceToSpend / noPriceWithSlippage),
+                    String.format("%.4f", noPriceWithSlippage));
             this.bought = true;
         } else {
             log.info("Decision: SKIP — neither side clears minEdge {} (yesEdge: {}, noEdge: {})", minEdge, yesEdge, noEdge);
@@ -149,30 +152,43 @@ public class ApplyStrat2 implements PriceUpdatable {
     // ─── Orders ───────────────────────────────────────────────────────────────
 
     private void buy(Market market, String side, Integer count, String price) {
-        log.info("Submitting BUY | ticker: {} | side: {} | count: {} | askPrice: {}",
-                market.getTicker(), side, count, price);
-        CreateOrderRequest request = new CreateOrderRequest(market.getTicker(), side, "buy");
-        request.setCount(count);
-        if (side.equals("yes")) {
-            request.setYesPriceDollars(toPriceWithSlippage(price));
-        } else {
-            request.setNoPriceDollars(toPriceWithSlippage(price));
-        }
-        currentOrder = kalshiService.createOrder(request);
-        if (currentOrder == null) {
+        CreateOrderV2Request request = toV2Order(market.getTicker(), side, "buy", count, price);
+        CreateOrderV2Response response = kalshiService.createOrder(request);
+        if (response == null) {
             log.error("Order failed — null response for {} {} x{}", side, market.getTicker(), count);
             return;
         }
-        String priceDollars = side.equals("yes")
-                ? currentOrder.getYesPriceDollars()
-                : currentOrder.getNoPriceDollars();
-        log.info("Bought {} | ticker: {} | filled: {} | price: ${} | orderId: {}",
-                currentOrder.getOutcomeSide(),
-                currentOrder.getTicker(),
-                currentOrder.getFillCountFp(),
-                priceDollars,
-                currentOrder.getOrderId()
+        currentPosition = new OpenPosition(market.getTicker(), side, response);
+        log.info("Bought {} | ticker: {} | filled: {} | avgPrice: ${}",
+                side,
+                market.getTicker(),
+                response.getFillCount(),
+                response.getAverageFillPrice()
         );
+    }
+
+    private void sell() {
+        if (currentPosition == null) {
+            log.warn("SELL skipped - currentPosition is null");
+            return;
+        }
+        double filledContracts = Double.parseDouble(currentPosition.getOrderResponse().getFillCount());
+        log.info("Preparing SELL order | ticker={} | outcomeSide={} | filledContracts={} | orderId={}",
+                currentPosition.getTicker(),
+                currentPosition.getOutcomeSide(),
+                filledContracts,
+                currentPosition.getOrderResponse().getOrderId());
+        CreateOrderV2Request request = toV2Order(
+                currentPosition.getTicker(),
+                currentPosition.getOutcomeSide(),
+                "sell",
+                (int) filledContracts,
+                currentPosition.getOrderResponse().getAverageFillPrice()   // exit at your own fill price, or fetch current market price
+        );
+        kalshiService.createOrder(request);
+        log.info("SELL submitted | ticker={} | side={} | count={}",
+                request.getTicker(), request.getSide(), request.getCount());
+        currentPosition = null;
     }
     // NOTE: no exit/safeguard logic exists yet for this strategy - sell() and a
     // continuous safeGuard()-equivalent (bound to schedule.cron.safe-handle,
@@ -197,9 +213,8 @@ public class ApplyStrat2 implements PriceUpdatable {
         return 1.0 / askDollars;
     }
 
-    private String toPriceWithSlippage(String askDollars) {
-        double price = Math.min(Double.parseDouble(askDollars) + slippageCents, 0.98);
-        return String.format("%.4f", price);
+    private double toPriceWithSlippage(double askDollars) {
+        return Math.min(askDollars + slippageCents, 0.98);
     }
 
     /**
@@ -215,6 +230,28 @@ public class ApplyStrat2 implements PriceUpdatable {
         return markets.stream()
                 .min(Comparator.comparingDouble(m -> Math.abs(m.getFloor_strike() - bitcoinPrice)))
                 .orElse(null);
+    }
+
+    private CreateOrderV2Request toV2Order(String ticker, String yesNoSide, String buySell, int count, String priceDollars) {
+        boolean isBid = (yesNoSide.equals("yes") && buySell.equals("buy"))
+                || (yesNoSide.equals("no") && buySell.equals("sell"));
+        String v2Side = isBid ? "bid" : "ask";
+        String v2Price = yesNoSide.equals("yes") ? priceDollars : oneMinus(priceDollars);
+        CreateOrderV2Request req = new CreateOrderV2Request(
+                ticker, v2Side, String.format("%.2f", (double) count), v2Price);
+        req.setClientOrderId(java.util.UUID.randomUUID().toString());
+        req.setTimeInForce("good_till_canceled");
+        req.setSelfTradePreventionType("taker_at_cross");
+        req.setSubaccount(0);
+        req.setExchangeIndex(0);
+        return req;
+    }
+
+    private String oneMinus(String priceDollars) {
+        java.math.BigDecimal price = new java.math.BigDecimal(priceDollars);
+        return java.math.BigDecimal.ONE.subtract(price)
+                .setScale(4, java.math.RoundingMode.HALF_UP)
+                .toPlainString();
     }
 
     // update Latest Price

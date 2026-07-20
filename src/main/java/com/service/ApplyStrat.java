@@ -161,7 +161,6 @@ public class ApplyStrat implements PriceUpdatable {
             return;
         }
         currentPosition = new OpenPosition(market.getTicker(), side, response);
-
         log.info("Bought {} | ticker: {} | filled: {} | avgPrice: ${}",
                 side,
                 market.getTicker(),
@@ -181,7 +180,6 @@ public class ApplyStrat implements PriceUpdatable {
                 currentPosition.getOutcomeSide(),
                 filledContracts,
                 currentPosition.getOrderResponse().getOrderId());
-
         CreateOrderV2Request request = toV2Order(
                 currentPosition.getTicker(),
                 currentPosition.getOutcomeSide(),
@@ -189,7 +187,6 @@ public class ApplyStrat implements PriceUpdatable {
                 (int) filledContracts,
                 currentPosition.getOrderResponse().getAverageFillPrice()   // exit at your own fill price, or fetch current market price
         );
-
         kalshiService.createOrder(request);
         log.info("SELL submitted | ticker={} | side={} | count={}",
                 request.getTicker(), request.getSide(), request.getCount());
@@ -251,13 +248,12 @@ public class ApplyStrat implements PriceUpdatable {
     private double toPriceWithSlippage(double askDollars) {
         return Math.min(askDollars + slippageCents, 0.98);
     }
+
     private CreateOrderV2Request toV2Order(String ticker, String yesNoSide, String buySell, int count, String priceDollars) {
         boolean isBid = (yesNoSide.equals("yes") && buySell.equals("buy"))
-                || (yesNoSide.equals("no")  && buySell.equals("sell"));
-
+                || (yesNoSide.equals("no") && buySell.equals("sell"));
         String v2Side = isBid ? "bid" : "ask";
         String v2Price = yesNoSide.equals("yes") ? priceDollars : oneMinus(priceDollars);
-
         CreateOrderV2Request req = new CreateOrderV2Request(
                 ticker, v2Side, String.format("%.2f", (double) count), v2Price);
         req.setClientOrderId(java.util.UUID.randomUUID().toString());
@@ -274,7 +270,6 @@ public class ApplyStrat implements PriceUpdatable {
                 .setScale(4, java.math.RoundingMode.HALF_UP)
                 .toPlainString();
     }
-
 
     // update Latest Price
     public void updateBrtiPrice(Double price) {
