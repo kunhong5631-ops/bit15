@@ -99,7 +99,9 @@ public class ApplyStrat3 {
         // Order placement blocks, so book updates are handled off the WebSocket thread.
         // onBackpressureLatest + prefetch 1: if an order call is slow, skip stale updates
         // and evaluate only the newest signal afterwards.
-        strategyThread = Schedulers.newSingle("strat3");
+        // Must be a blocking-capable scheduler: newSingle/parallel threads reject block().
+        // One thread keeps signals strictly in order.
+        strategyThread = Schedulers.newBoundedElastic(1, Integer.MAX_VALUE, "strat3");
         bookSubscription = Flux.merge(
                         bookStream.updates(),
                         Flux.interval(Duration.ofSeconds(1)).map(t -> TIMER_TICK))

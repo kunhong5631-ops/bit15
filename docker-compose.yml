@@ -12,7 +12,7 @@ services:
       KAL_PRIVATE_KEY_PATH: /app/keys/kalshi-private-key.pem
       CMC_API_KEY: ${CMC_API_KEY}
     volumes:
-      - ./keys:/app/keys:ro
+      - ${KAL_CREDENTIALS_DIR}:/app/keys:ro
     restart: unless-stopped
 
   bit15-1hour:
@@ -28,5 +28,22 @@ services:
       KAL_PRIVATE_KEY_PATH: /app/keys/kalshi-private-key.pem
       CMC_API_KEY: ${CMC_API_KEY}
     volumes:
-      - ./keys:/app/keys:ro
+      - ${KAL_CREDENTIALS_DIR}:/app/keys:ro
     restart: unless-stopped
+
+  # Kalshi demo (paper money). Only starts when asked for: docker compose up --build bit15-demo
+  bit15-demo:
+    profiles: ["demo"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: bit15-demo
+    ports:
+      - "8083:8080"
+    environment:
+      SPRING_PROFILES_ACTIVE: fifteen-min,demo
+      KAL_DEMO_API_KEY: ${KAL_DEMO_API_KEY}
+      KAL_DEMO_PRIVATE_KEY_PATH1: /app/keys/kalshi-demo-private-key.pem
+      CMC_API_KEY: ${CMC_API_KEY}
+    volumes:
+      - ${KAL_CREDENTIALS_DIR}:/app/keys:ro

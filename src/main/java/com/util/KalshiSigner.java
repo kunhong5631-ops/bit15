@@ -21,9 +21,6 @@ public class KalshiSigner {
     @Value("${betting.privateKeyPath}")
     private String privateKeyPath;
 
-//    @Value("${betting.demoPrivateKeyPath}")
-//    private String bettingDemoPrivateKeyPath;
-
     private PrivateKey privateKey;
 
     @PostConstruct

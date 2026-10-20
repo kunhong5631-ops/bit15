@@ -41,15 +41,8 @@ public class WebClientConfig {
     @Value("${betting.baseurl}")
     private String baseUrl;
 
-//    @Value("${betting.demoBaseUrl}")
-//    private String demoBaseUrl;
-
     @Value("${betting.accessKey}")
     private String apiKeyId;
-
-//    @Value("${betting.demoAccessKey}")
-//    private String demoAccessKey;
-
 
     private final KalshiSigner kalshiSigner;
 

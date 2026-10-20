@@ -267,9 +267,18 @@ public class KalshiOrderBookStream {
         if (book == null) {
             return;
         }
-        book.applyDelta(msg.path("side").asText(),
-                new BigDecimal(msg.path("price_dollars").asText()),
-                new BigDecimal(msg.path("delta_fp").asText()));
+        String side = msg.path("side").asText();
+        String price = msg.path("price_dollars").asText();
+        String delta = msg.path("delta_fp").asText();
+        // Deltas can arrive many times a second, so they're DEBUG-only.
+        // Enable with logging.level.com.service.KalshiOrderBookStream=DEBUG
+        String topBefore = log.isDebugEnabled() ? book.toString() : null;
+        book.applyDelta(side, new BigDecimal(price), new BigDecimal(delta));
+        if (log.isDebugEnabled()) {
+            String topAfter = book.toString();
+            log.debug("Kalshi delta {} {} @ {} {} (seq {}) | {}", book.getTicker(), side, price, delta, seq,
+                    topAfter.equals(topBefore) ? "top unchanged" : topAfter);
+        }
         updates.tryEmitNext(book.getTicker());
     }
 
