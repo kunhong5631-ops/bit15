@@ -4,6 +4,7 @@ import com.Interface.PriceUpdatable;
 import com.model.kalshi.*;
 import com.util.PriceUtils;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Profile;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -18,6 +19,7 @@ import static com.util.PriceUtils.payoutRatio;
 @Slf4j
 @Service
 @Profile("fifteen-min")
+@ConditionalOnProperty(name = "strat1.enabled", havingValue = "true", matchIfMissing = true)
 @RequiredArgsConstructor
 public class ApplyStrat implements PriceUpdatable {
     private final FetchCrypto fetchCrypto;

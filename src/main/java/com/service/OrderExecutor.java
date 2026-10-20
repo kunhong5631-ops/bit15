@@ -75,10 +75,13 @@ public class OrderExecutor {
         req.setClientOrderId(UUID.randomUUID().toString());
         req.setTimeInForce(timeInForce);
         req.setSelfTradePreventionType("taker_at_cross");
-        // A sell should only ever close what we hold, never open the opposite side
-        req.setReduceOnly(action.equals("sell") ? Boolean.TRUE : null);
+        // A sell should only ever close what we hold, never open the opposite side.
+        // Kalshi rejects reduce_only on anything but immediate_or_cancel.
+        boolean reduceOnly = action.equals("sell") && timeInForce.equals(IMMEDIATE_OR_CANCEL);
+        req.setReduceOnly(reduceOnly ? Boolean.TRUE : null);
         req.setSubaccount(0);
-        req.setExchangeIndex(0);
+        // exchange_index left unset so Kalshi routes to the shard that hosts the ticker;
+        // hard-coding 0 gives "market_not_found" for markets on other shards.
         return req;
     }
 }

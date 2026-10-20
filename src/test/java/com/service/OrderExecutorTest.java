@@ -46,6 +46,19 @@ class OrderExecutorTest {
     }
 
     @Test
+    void exchangeIndexIsLeftForKalshiToRoute() {
+        assertNull(submitted("yes", "buy", "0.30").getExchangeIndex());
+    }
+
+    @Test
+    void restingSellIsNotReduceOnlyBecauseKalshiRejectsIt() {
+        orderExecutor.submit("KXBTC15M-TEST", "yes", "sell", 10, new BigDecimal("0.40"), OrderExecutor.GOOD_TILL_CANCELED);
+        ArgumentCaptor<CreateOrderV2Request> captor = ArgumentCaptor.forClass(CreateOrderV2Request.class);
+        verify(kalshiService).createOrder(captor.capture());
+        assertNull(captor.getValue().getReduceOnly());
+    }
+
+    @Test
     void sellYesIsReduceOnlyYesAsk() {
         CreateOrderV2Request req = submitted("yes", "sell", "0.40");
         assertEquals("ask", req.getSide());
