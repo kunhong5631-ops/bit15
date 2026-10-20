@@ -29,10 +29,10 @@ import java.util.List;
  * (e.g. YES 0.30 / NO 0.70, or YES 0.70 / NO 0.30), buy that cheap side.
  *
  * Exit: sell as soon as the bid for our side is at least entry + the required profit. The
- * required profit starts at takeProfit and drops by takeProfitDecayPerMinute for every minute
- * held, never below minTakeProfit (e.g. +0.10, +0.09 a minute later, ... down to +0.01).
- * Once only forceExitMinutesLeft remain, whatever is still held is sold immediately into
- * the existing bids, at a profit or a loss.
+ * required profit starts at takeProfit and shrinks linearly with time down to minTakeProfit
+ * at takeProfitDecayEndMinutesLeft (e.g. +0.10 right after entry, +0.01 with 1 min left),
+ * so the closer to close, the smaller the profit we'll accept (0.30 -> 0.31 near the end).
+ * If it never gets there, the position is held to settlement.
  *
  * Prices come from the live WebSocket order book (KalshiOrderBookStream), not REST polling.
  * At most one entry per market.
@@ -93,7 +93,7 @@ public class ApplyStrat3 {
     }
 
     // ─── Lifecycle ────────────────────────────────────────────────────────────
-
+    
     @PostConstruct
     public void start() {
         // Order placement blocks, so book updates are handled off the WebSocket thread.
