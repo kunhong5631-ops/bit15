@@ -2,6 +2,7 @@ package com.service;
 
 import com.Interface.PriceUpdatable;
 import com.model.kalshi.*;
+import com.util.PriceUtils;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Profile;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -9,10 +10,10 @@ import org.springframework.stereotype.Service;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
-import java.time.Instant;
-import java.time.LocalDateTime;
-import java.util.Arrays;
+import java.math.BigDecimal;
 import java.util.List;
+
+import static com.util.PriceUtils.payoutRatio;
 
 @Slf4j
 @Service
@@ -21,6 +22,7 @@ import java.util.List;
 public class ApplyStrat implements PriceUpdatable {
     private final FetchCrypto fetchCrypto;
     private final KalshiService kalshiService;
+    private final OrderExecutor orderExecutor;
     // ─── Config ───────────────────────────────────────────────────────────────
     @Value("${strat.buyPercentDiff}")
     private double buyPercentDiff;
@@ -68,7 +70,7 @@ public class ApplyStrat implements PriceUpdatable {
      * :01, :16, :31, :46 — snapshot baseline price and load market
      */
     @Scheduled(cron = "${schedule.cron.on-the-quarter}", zone = "${schedule.timezone}")
-    public void runOnQuarter() {
+    private void runOnQuarter() {
         currentMarket = fetchCurrentMarket();
         baselinePrice = currentMarket.getFloor_strike();
         if (bought) {
@@ -83,7 +85,7 @@ public class ApplyStrat implements PriceUpdatable {
     // priceReceived is placed to fix the below issue but the first interval i.e 14:07, 29:07 will be skipped - fix
     @Scheduled(cron = "${schedule.cron.window-first}", zone = "${schedule.timezone}")
     @Scheduled(cron = "${schedule.cron.window-second}", zone = "${schedule.timezone}")
-    public void runYolo() {
+    private void runYolo() {
         if (!priceReceived) {
             log.info("Yolo skipped — BRT price not yet received");
             return;
@@ -112,8 +114,8 @@ public class ApplyStrat implements PriceUpdatable {
         log.info("Current Market: {}", currentMarket);
         double yesAsk = Double.parseDouble(currentMarket.getYes_ask_dollars());
         double noAsk = Double.parseDouble(currentMarket.getNo_ask_dollars());
-        double yesPriceWithSlippage = toPriceWithSlippage(yesAsk);
-        double noPriceWithSlippage = toPriceWithSlippage(noAsk);
+        double yesPriceWithSlippage = PriceUtils.withSlippage(yesAsk, slippageCents);
+        double noPriceWithSlippage = PriceUtils.withSlippage(noAsk, slippageCents);
         double yesPayoutRatio = payoutRatio(yesAsk);
         double noPayoutRatio = payoutRatio(noAsk);
         double priceDelta = Math.abs(price - baselinePrice);
@@ -134,39 +136,16 @@ public class ApplyStrat implements PriceUpdatable {
     private double getMedianBitcoinPrice() {
         double[] prices = fetchCrypto.fetchAll();
         this.bitcoinPriceFetchedFromOtherSource = true;
-        Arrays.sort(prices);
-        int n = prices.length;
-        if (n % 2 == 0) {
-            return (prices[n / 2 - 1] + prices[n / 2]) / 2.0;
-        } else {
-            return prices[n / 2];
-        }
+        return PriceUtils.median(prices);
     }
-//    private void earlyBird() {
-//        log.info("Current Market: {}", currentMarket);
-//        double price = this.brtPrice;
-//        if (Math.abs(price - baselinePrice) > 8000) {
-//            if ("placeHolderIstrue" && "payoutRatioisgreaterthan30percent") {
-//                buy();
-//            }
-//        }
-//    }
+
     // ─── Orders ───────────────────────────────────────────────────────────────
 
     private void buy(Market market, String side, Integer count, String price) {
-        CreateOrderV2Request request = toV2Order(market.getTicker(), side, "buy", count, price);
-        CreateOrderV2Response response = kalshiService.createOrder(request);
-        if (response == null) {
-            log.error("Order failed — null response for {} {} x{}", side, market.getTicker(), count);
-            return;
+        OpenPosition position = orderExecutor.buy(market.getTicker(), side, count, new BigDecimal(price));
+        if (position != null) {
+            currentPosition = position;
         }
-        currentPosition = new OpenPosition(market.getTicker(), side, response);
-        log.info("Bought {} | ticker: {} | filled: {} | avgPrice: ${}",
-                side,
-                market.getTicker(),
-                response.getFillCount(),
-                response.getAverageFillPrice()
-        );
     }
 
     private void sell() {
@@ -174,22 +153,8 @@ public class ApplyStrat implements PriceUpdatable {
             log.warn("SELL skipped - currentPosition is null");
             return;
         }
-        double filledContracts = Double.parseDouble(currentPosition.getOrderResponse().getFillCount());
-        log.info("Preparing SELL order | ticker={} | outcomeSide={} | filledContracts={} | orderId={}",
-                currentPosition.getTicker(),
-                currentPosition.getOutcomeSide(),
-                filledContracts,
-                currentPosition.getOrderResponse().getOrderId());
-        CreateOrderV2Request request = toV2Order(
-                currentPosition.getTicker(),
-                currentPosition.getOutcomeSide(),
-                "sell",
-                (int) filledContracts,
-                currentPosition.getOrderResponse().getAverageFillPrice()   // exit at your own fill price, or fetch current market price
-        );
-        kalshiService.createOrder(request);
-        log.info("SELL submitted | ticker={} | side={} | count={}",
-                request.getTicker(), request.getSide(), request.getCount());
+        // exits at your own fill price; could fetch the current market price instead
+        orderExecutor.sell(currentPosition);
         currentPosition = null;
     }
 
@@ -198,7 +163,7 @@ public class ApplyStrat implements PriceUpdatable {
         if (currentMarket == null || currentOrder == null) return;
         double price = this.brtPrice;
         double priceDelta = Math.abs(price - baselinePrice);
-        long secondsLeft = currentMarket.getClose_time().toEpochSecond() - Instant.now().getEpochSecond();
+        long secondsLeft = PriceUtils.secondsUntil(currentMarket.getClose_time());
         boolean isYes = "yes".equalsIgnoreCase(currentOrder.getOutcomeSide());
         double currentMarketPayout = isYes ? payoutRatio(Double.parseDouble(currentMarket.getYes_ask_dollars()))
                 : payoutRatio(Double.parseDouble(currentMarket.getNo_ask_dollars()));
@@ -233,42 +198,12 @@ public class ApplyStrat implements PriceUpdatable {
     // ─── Helpers ──────────────────────────────────────────────────────────────
     private Market fetchCurrentMarket() {
         String eventTicker = kalshiService.latestBtc15MinEventTicker();
-        GetEventResponse res = kalshiService.getBTCEvent(eventTicker);
-        if (res == null || res.getMarkets() == null || res.getMarkets().isEmpty()) {
+        List<Market> markets = kalshiService.getEventMarkets(eventTicker);
+        if (markets.isEmpty()) {
             log.warn("No market found for ticker: {}", eventTicker);
             return null;
         }
-        return res.getMarkets().getFirst();
-    }
-
-    private double payoutRatio(Double askDollars) {
-        return 1.0 / askDollars;
-    }
-
-    private double toPriceWithSlippage(double askDollars) {
-        return Math.min(askDollars + slippageCents, 0.98);
-    }
-
-    private CreateOrderV2Request toV2Order(String ticker, String yesNoSide, String buySell, int count, String priceDollars) {
-        boolean isBid = (yesNoSide.equals("yes") && buySell.equals("buy"))
-                || (yesNoSide.equals("no") && buySell.equals("sell"));
-        String v2Side = isBid ? "bid" : "ask";
-        String v2Price = yesNoSide.equals("yes") ? priceDollars : oneMinus(priceDollars);
-        CreateOrderV2Request req = new CreateOrderV2Request(
-                ticker, v2Side, String.format("%.2f", (double) count), v2Price);
-        req.setClientOrderId(java.util.UUID.randomUUID().toString());
-        req.setTimeInForce("good_till_canceled");
-        req.setSelfTradePreventionType("taker_at_cross");
-        req.setSubaccount(0);
-        req.setExchangeIndex(0);
-        return req;
-    }
-
-    private String oneMinus(String priceDollars) {
-        java.math.BigDecimal price = new java.math.BigDecimal(priceDollars);
-        return java.math.BigDecimal.ONE.subtract(price)
-                .setScale(4, java.math.RoundingMode.HALF_UP)
-                .toPlainString();
+        return markets.getFirst();
     }
 
     // update Latest Price
@@ -277,6 +212,5 @@ public class ApplyStrat implements PriceUpdatable {
         this.priceReceived = true;
         log.info("BRTI price updated: ${}", price);
     }
-    // ─── Future Strategies ────────────────────────────────────────────────────
 
 }

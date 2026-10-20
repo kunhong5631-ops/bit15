@@ -10,6 +10,7 @@ import org.springframework.web.reactive.function.client.WebClient;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Locale;
 
@@ -39,39 +40,29 @@ public class KalshiService {
                 .block();
     }
 
-    public String latestBtc15MinEventTicker() {
-        ZonedDateTime nowET = ZonedDateTime.now(ZoneId.of("America/New_York"));
-        int minute = nowET.getMinute();
-        int nextMinute = ((minute / 15) + 1) * 15;
-        ZonedDateTime target;
-        if (nextMinute == 60) {
-            target = nowET.plusHours(1)
-                    .withMinute(0)
-                    .withSecond(0)
-                    .withNano(0);
-        } else {
-            target = nowET.withMinute(nextMinute)
-                    .withSecond(0)
-                    .withNano(0);
-        }
-        String formattedDate = target.format(
-                        DateTimeFormatter.ofPattern("yyMMMddHHmm")
-                                .withLocale(Locale.ENGLISH))
-                .toUpperCase();
-        return "KXBTC15M-" + formattedDate;
+    /** Markets in an event, or an empty list if Kalshi returned none. */
+    public List<Market> getEventMarkets(String eventTicker) {
+        GetEventResponse res = getBTCEvent(eventTicker);
+        return res == null || res.getMarkets() == null ? List.of() : res.getMarkets();
     }
 
+    /** Event ticker of the currently open 15-min market, e.g. KXBTC15M-25OCT191215 (named by its close time). */
+    public String latestBtc15MinEventTicker() {
+        ZonedDateTime nowET = ZonedDateTime.now(ZoneId.of("America/New_York"));
+        int nextQuarter = ((nowET.getMinute() / 15) + 1) * 15;
+        ZonedDateTime close = nowET.truncatedTo(ChronoUnit.HOURS).plusMinutes(nextQuarter);
+        return "KXBTC15M-" + formatTickerTime(close, "yyMMMddHHmm");
+    }
+
+    /** Event ticker of the currently open hourly market, e.g. KXBTCD-25OCT1913 (named by its close time). */
     public String latestBtc1HourEventTicker() {
         ZonedDateTime nowET = ZonedDateTime.now(ZoneId.of("America/New_York"));
-        ZonedDateTime target = nowET.plusHours(1)
-                .withMinute(0)
-                .withSecond(0)
-                .withNano(0);
-        String formattedDate = target.format(
-                        DateTimeFormatter.ofPattern("yyMMMddHH")
-                                .withLocale(Locale.ENGLISH))
-                .toUpperCase();
-        return "KXBTCD-" + formattedDate;
+        ZonedDateTime close = nowET.truncatedTo(ChronoUnit.HOURS).plusHours(1);
+        return "KXBTCD-" + formatTickerTime(close, "yyMMMddHH");
+    }
+
+    private static String formatTickerTime(ZonedDateTime time, String pattern) {
+        return time.format(DateTimeFormatter.ofPattern(pattern).withLocale(Locale.ENGLISH)).toUpperCase();
     }
 
     public List<Market> getLastTenBtc15MinResults() {
