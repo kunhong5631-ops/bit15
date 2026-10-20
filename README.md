@@ -1,38 +1,140 @@
-Create a .env file with the following:
+# bit15
 
-KAL_API_KEY
+A Spring Boot bot that trades Kalshi's Bitcoin prediction markets: the **15-minute** (`KXBTC15M`) and **hourly** (`KXBTCD`) "will BTC be above X at close" contracts.
 
-KAL_PRIVATE_KEY_PATH
+## Strategies
 
-CMC_API_KEY
+| Strategy                    | Profile       | Market | Idea                                                                                                                                                                                                                 |
+| --------------------------- | ------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ApplyStrat` (yolo)         | `fifteen-min` | 15-min | In the last ~2 minutes, if BTC is still within `yoloPriceRange` of the baseline and one side pays more than `yoloMultiplier`x, buy that side.                                                                        |
+| `ApplyStrat2`               | `one-hour`    | Hourly | Picks the strike closest to the current price, prices it with a driftless GBM model using live volatility, and buys the side whose edge exceeds `minEdge`.                                                           |
+| `ApplyStrat3` (early scalp) | `fifteen-min` | 15-min | In the first minutes of a market, buys whichever side drops to `buyThreshold` or below, then takes profit with a target that shrinks every minute, and force-sells before close. Uses the live WebSocket order book. |
 
-Then run Source .env
+`ApplyStrat` and `ApplyStrat2` act on the BTC price posted to `POST /api/btc-price`, so something must be sending prices there. `ApplyStrat3` only needs Kalshi.
 
-Or use intelij and add the following enviromental variable to intelij's enviromental variable configuration 
+## Setup
 
-<img width="461" height="162" alt="image" src="https://github.com/user-attachments/assets/71475530-8e9c-4df2-a57d-f3ee0d51b9dc" />
+### 1. Kalshi API keys
 
+Create an API key in your Kalshi account (and a separate one at [demo.kalshi.co](https://demo.kalshi.co) for paper trading). Save the private key `.pem` files outside the repo, e.g.:
 
+```
+C:\Users\<you>\.credentials\kalshi-private-key.pem        # production
+C:\Users\<you>\.credentials\kalshi-demo-private-key.pem   # demo
+```
 
-You can modify the following fields in the application.properties file
+### 2. `.env`
 
-Fetches bitcoin price every 1,16,31,46,1 interval to avoid baseline price not populated
+Create a `.env` file in the project root. It is gitignored, so never commit it.
 
-<schedule.cron.on-the-quarter=0 1,16,31,46 * * * *>
+```properties
+# Folder with the .pem files; Docker mounts it read-only at /app/keys
+KAL_CREDENTIALS_DIR=C:/Users/<you>/.credentials
 
-Intervals to run the yolo function, currently runs at 14:07, 14:14, 14:21 to 14:56
+# Production
+KAL_API_KEY=<key id>
+KAL_PRIVATE_KEY_PATH=C:/Users/<you>/.credentials/kalshi-private-key.pem
 
-<schedule.cron.yolo=7/7 14,29,44,59 * * * *>
+# Demo
+KAL_DEMO_API_KEY=<demo key id>
+KAL_DEMO_PRIVATE_KEY_PATH1=C:/Users/<you>/.credentials/kalshi-demo-private-key.pem
 
-Only run the yolo function if the baseline price to the current price only differs by the yoloPriceRange
+```
 
-<strat.yoloPriceRange=20>
+Docker Compose reads `.env` automatically. Spring Boot does **not**, so for local runs load these as environment variables. In IntelliJ, add them to the run configuration:
 
-Only run yolo function if the multiplier is greater the yoloMultiplier
+<img width="461" height="162" alt="IntelliJ environment variables" src="https://github.com/user-attachments/assets/71475530-8e9c-4df2-a57d-f3ee0d51b9dc" />
 
-<strat.yoloMultiplier=20>
+## Running
 
-The maximum price to buy in the yolo function
+### Demo (paper money)
 
-<strat.yoloPriceToSpend=3>
+Use this to test strategies. It runs only `ApplyStrat3` against demo.kalshi.co:
 
+```bash
+docker compose --profile demo up -d --build bit15-demo
+docker logs -f bit15-demo
+docker compose --profile demo down
+```
+
+### Production
+
+```bash
+docker compose up -d --build   # bit15-15min on :8081, bit15-1hour on :8082
+```
+
+### Locally
+
+Requires JDK 21.
+
+```bash
+./gradlew clean build
+./gradlew bootRun --args="--spring.profiles.active=fifteen-min"        # production keys
+./gradlew bootRun --args="--spring.profiles.active=fifteen-min,demo"   # demo keys
+```
+
+### Profiles
+
+| Profile       | Effect                                                                                                                                    |
+| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `fifteen-min` | Runs `ApplyStrat` + `ApplyStrat3` on the 15-min markets                                                                                   |
+| `one-hour`    | Runs `ApplyStrat2` on the hourly markets                                                                                                  |
+| `demo`        | Combine with the above. Points every Kalshi call at demo, uses the `KAL_DEMO_*` keys, turns `ApplyStrat` off, and logs order-book updates |
+
+## Configuration
+
+Settings live in `src/main/resources/application-<profile>.properties`. Prices are in dollars (`0.30` = 30¢).
+
+### ApplyStrat3 — `application-fifteen-min.properties`
+
+| Property                                                                  | Meaning                                                                              |
+| ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `strat3.enabled`                                                          | Turn the strategy on/off                                                             |
+| `strat3.entryWindowStartMinutesLeft` / `strat3.entryWindowEndMinutesLeft` | Only buy while minutes-to-close is between these (`15` → `12` = first 3 minutes)     |
+| `strat3.buyThreshold`                                                     | Buy a side once its ask is at or below this                                          |
+| `strat3.takeProfit`                                                       | Profit per contract required right after buying                                      |
+| `strat3.takeProfitDecayPerMinute`                                         | Required profit drops by this much per minute held                                   |
+| `strat3.minTakeProfit`                                                    | Required profit never goes below this                                                |
+| `strat3.forceExitMinutesLeft`                                             | At this many minutes to close, sell everything into the current bids, profit or loss |
+| `strat3.dollarsToSpend`                                                   | Dollars per entry (`contracts = floor(dollarsToSpend / ask)`)                        |
+| `strat3.marketRefreshMs`                                                  | How often to check for the next market                                               |
+
+Example with `takeProfit=0.10`, `takeProfitDecayPerMinute=0.01`, `minTakeProfit=0.01`, bought at 0.30: sell at ≥0.40 right away, ≥0.37 after 3 minutes, ≥0.31 after 9+ minutes, and force-sell at `forceExitMinutesLeft`.
+
+### ApplyStrat (yolo) — `application-fifteen-min.properties`
+
+| Property                                                     | Meaning                                                               |
+| ------------------------------------------------------------ | --------------------------------------------------------------------- |
+| `strat1.enabled`                                             | Turn the strategy on/off (default `true`)                             |
+| `schedule.cron.on-the-quarter`                               | When to load the new market and baseline price (`:01, :16, :31, :46`) |
+| `schedule.cron.window-first` / `schedule.cron.window-second` | When the yolo check runs, in the last ~2 minutes of each market       |
+| `strat.yoloPriceRange`                                       | Only buy if BTC is within this many dollars of the baseline           |
+| `strat.yoloMultiplier`                                       | Only buy if the payout multiplier is above this                       |
+| `strat.yoloPriceToSpend`                                     | Dollars per yolo buy                                                  |
+| `strat.slippageCents`                                        | Added to the ask when sizing an order (in `application.properties`)   |
+
+### ApplyStrat2 — `application-one-hour.properties`
+
+| Property                                                     | Meaning                                                  |
+| ------------------------------------------------------------ | -------------------------------------------------------- |
+| `strat.hourly.priceRange`                                    | Only trade strikes within this many dollars of the price |
+| `strat.hourly.minEdge`                                       | Minimum model-probability minus ask to buy               |
+| `strat.hourly.priceToSpend`                                  | Dollars per buy                                          |
+| `strat.hourly.volWindowSeconds` / `strat.hourly.volMinTicks` | Volatility window and minimum samples                    |
+
+## Project layout
+
+```
+src/main/java/com/
+├── service/
+│   ├── ApplyStrat, ApplyStrat2, ApplyStrat3   strategies
+│   ├── KalshiService                          Kalshi REST client (events, markets, orders)
+│   ├── KalshiOrderBookStream                  live order books over Kalshi's WebSocket
+│   ├── OrderExecutor                          places orders ("buy 10 NO @ 0.30" → Kalshi V2 format)
+│   ├── FetchCrypto                            BTC price from Coinbase/Kraken/Bitstamp/CMC
+│   └── GbmProbabilityModel, VolatilityEstimator
+├── util/      KalshiSigner (RSA-PSS request signing), PriceUtils
+├── config/    WebClient + volatility beans
+├── controller/BtcPriceController             POST /api/btc-price
+└── model/     API request/response types
+```
