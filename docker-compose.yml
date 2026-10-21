@@ -66,3 +66,24 @@ services:
       CMC_API_KEY: ${CMC_API_KEY}
     volumes:
       - ${KAL_CREDENTIALS_DIR}:/app/keys:ro
+
+  # Kalshi demo (paper money), yolo strategy (ApplyStrat) only. Only starts when asked for:
+  #   docker compose --profile demo up -d --build bit15-demo-yolo
+  # ApplyStrat3 is switched off here so it doesn't double-trade alongside bit15-demo.
+  bit15-demo-yolo:
+    profiles: ["demo"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: bit15-demo-yolo
+    ports:
+      - "8085:8080"
+    environment:
+      SPRING_PROFILES_ACTIVE: fifteen-min,demo
+      STRAT1_ENABLED: "true"
+      STRAT3_ENABLED: "false"
+      KAL_DEMO_API_KEY: ${KAL_DEMO_API_KEY}
+      KAL_DEMO_PRIVATE_KEY_PATH1: /app/keys/kalshi-demo-private-key.pem
+      CMC_API_KEY: ${CMC_API_KEY}
+    volumes:
+      - ${KAL_CREDENTIALS_DIR}:/app/keys:ro
