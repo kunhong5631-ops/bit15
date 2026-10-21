@@ -31,7 +31,8 @@ services:
       - ${KAL_CREDENTIALS_DIR}:/app/keys:ro
     restart: unless-stopped
 
-  # Kalshi demo (paper money). Only starts when asked for: docker compose up --build bit15-demo
+  # Kalshi demo (paper money), 15-min strategies. Only starts when asked for:
+  #   docker compose --profile demo up -d --build bit15-demo
   bit15-demo:
     profiles: ["demo"]
     build:
@@ -42,6 +43,24 @@ services:
       - "8083:8080"
     environment:
       SPRING_PROFILES_ACTIVE: fifteen-min,demo
+      KAL_DEMO_API_KEY: ${KAL_DEMO_API_KEY}
+      KAL_DEMO_PRIVATE_KEY_PATH1: /app/keys/kalshi-demo-private-key.pem
+      CMC_API_KEY: ${CMC_API_KEY}
+    volumes:
+      - ${KAL_CREDENTIALS_DIR}:/app/keys:ro
+
+  # Kalshi demo (paper money), hourly strategy (ApplyStrat2). Only starts when asked for:
+  #   docker compose --profile demo up -d --build bit15-demo-1hour
+  bit15-demo-1hour:
+    profiles: ["demo"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: bit15-demo-1hour
+    ports:
+      - "8084:8080"
+    environment:
+      SPRING_PROFILES_ACTIVE: one-hour,demo
       KAL_DEMO_API_KEY: ${KAL_DEMO_API_KEY}
       KAL_DEMO_PRIVATE_KEY_PATH1: /app/keys/kalshi-demo-private-key.pem
       CMC_API_KEY: ${CMC_API_KEY}
