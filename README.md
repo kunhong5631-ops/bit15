@@ -10,7 +10,7 @@ A Spring Boot bot that trades Kalshi's Bitcoin prediction markets: the **15-minu
 | `ApplyStrat2`               | `one-hour`    | Hourly | At the start of each hour, buys YES on the lowest strike priced at `targetPrice` (1¢) and NO on the highest strike priced at `targetPrice`, splitting `maxSpendPerHour` evenly between them, and holds both to settlement. |
 | `ApplyStrat3` (early scalp) | `fifteen-min` | 15-min | In the first minutes of a market, buys whichever side drops to `buyThreshold` or below, then takes profit with a target that shrinks every minute, and force-sells before close. Uses the live WebSocket order book. |
 
-`ApplyStrat` acts on the BTC price posted to `POST /api/btc-price`, so something must be sending prices there. `ApplyStrat2` and `ApplyStrat3` only need Kalshi.
+`ApplyStrat` gets the BTC price from `BtcPriceStream`: the median of live trades on Coinbase, Kraken and Bitstamp WebSockets (a free proxy for the CF Benchmarks BRTI that Kalshi settles on). `POST /api/btc-price` still works as a manual override. `ApplyStrat2` and `ApplyStrat3` only need Kalshi.
 
 ## Setup
 
@@ -113,6 +113,14 @@ Example with `takeProfit=0.10`, `takeProfitDecayPerMinute=0.01`, `minTakeProfit=
 | `strat.yoloPriceToSpend`                                     | Dollars per yolo buy                                                  |
 | `strat.slippageCents`                                        | Added to the ask when sizing an order (in `application.properties`)   |
 
+### BTC price stream — `application.properties`
+
+| Property                     | Meaning                                                                     |
+| ---------------------------- | --------------------------------------------------------------------------- |
+| `btcPrice.stream.enabled`    | Stream the BTC price from exchanges (only connects if a strategy needs it) |
+| `btcPrice.publishIntervalMs` | How often the median is pushed to strategies (only when it changed)        |
+| `btcPrice.maxAgeSeconds`     | Ignore an exchange whose last trade is older than this                     |
+
 ### ApplyStrat2 — `application-one-hour.properties`
 
 | Property                         | Meaning                                                                                      |
@@ -130,6 +138,7 @@ src/main/java/com/
 │   ├── ApplyStrat, ApplyStrat2, ApplyStrat3   strategies
 │   ├── KalshiService                          Kalshi REST client (events, markets, orders)
 │   ├── KalshiOrderBookStream                  live order books over Kalshi's WebSocket
+│   ├── BtcPriceStream                         live BTC price (median of Coinbase/Kraken/Bitstamp WebSockets)
 │   ├── FifteenMinMarketTracker                tracks the open 15-min market + its order-book subscription
 │   ├── OrderExecutor                          places orders ("buy 10 NO @ 0.30" → Kalshi V2 format)
 │   └── FetchCrypto                            BTC price from Coinbase/Kraken/Bitstamp/CMC

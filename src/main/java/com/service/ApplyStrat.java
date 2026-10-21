@@ -265,7 +265,7 @@ public class ApplyStrat implements PriceUpdatable {
     public void updateBrtiPrice(Double price) {
         this.brtPrice = price;
         this.priceReceived = true;
-        log.info("BRTI price updated: ${}", price);
+        log.debug("BRTI price updated: ${}", price); // ~1/s from BtcPriceStream
     }
 
 }
