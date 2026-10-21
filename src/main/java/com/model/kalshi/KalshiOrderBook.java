@@ -67,6 +67,11 @@ public class KalshiOrderBook {
         return yesBids.isEmpty() ? BigDecimal.ZERO : yesBids.lastEntry().getValue();
     }
 
+    /** Cheapest price to buy "yes" / "no" right now, or null if nobody is offering. */
+    public synchronized BigDecimal bestAsk(String side) {
+        return side.equals("yes") ? bestYesAsk() : bestNoAsk();
+    }
+
     /** Highest bid for "yes" / "no", or null if that side has no bids. */
     public synchronized BigDecimal bestBid(String side) {
         NavigableMap<BigDecimal, BigDecimal> bids = book(side);

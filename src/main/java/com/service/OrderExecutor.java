@@ -34,7 +34,7 @@ public class OrderExecutor {
             return null;
         }
         log.info("Bought {} | ticker: {} | filled: {} | avgPrice: ${}",
-                side, ticker, response.getFillCount(), response.getAverageFillPrice());
+                side, ticker, response.getFillCount(), fillPrice(side, response));
         return new OpenPosition(ticker, side, response);
     }
 
@@ -45,9 +45,22 @@ public class OrderExecutor {
         log.info("Preparing SELL order | ticker={} | outcomeSide={} | filledContracts={} | orderId={}",
                 position.getTicker(), position.getOutcomeSide(), filledContracts, buy.getOrderId());
         submit(position.getTicker(), position.getOutcomeSide(), "sell", filledContracts,
-                new BigDecimal(buy.getAverageFillPrice()), GOOD_TILL_CANCELED);
+                fillPrice(position.getOutcomeSide(), buy), GOOD_TILL_CANCELED);
         log.info("SELL submitted | ticker={} | side={} | count={}",
                 position.getTicker(), position.getOutcomeSide(), filledContracts);
+    }
+
+    /**
+     * Average fill price for the side actually traded, or null if nothing filled.
+     * Kalshi reports average_fill_price on the YES leg (a NO buy at 0.022 comes back as 0.978),
+     * so NO prices are 1 - that.
+     */
+    public static BigDecimal fillPrice(String side, CreateOrderV2Response response) {
+        if (response == null || response.getAverageFillPrice() == null) {
+            return null;
+        }
+        BigDecimal yesPrice = new BigDecimal(response.getAverageFillPrice());
+        return side.equals("yes") ? yesPrice : BigDecimal.ONE.subtract(yesPrice);
     }
 
     /**

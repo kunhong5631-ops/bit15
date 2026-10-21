@@ -75,4 +75,15 @@ class OrderExecutorTest {
         assertEquals(OrderExecutor.IMMEDIATE_OR_CANCEL, req.getTimeInForce());
         assertNotNull(req.getClientOrderId());
     }
+
+    @Test
+    void fillPriceConvertsKalshisYesLegPriceToTheTradedSide() {
+        // Real demo fill: NO bought at an ask of 0.022, Kalshi reported average_fill_price 0.9780
+        com.model.kalshi.CreateOrderV2Response r = new com.model.kalshi.CreateOrderV2Response();
+        r.setAverageFillPrice("0.9780");
+        assertEquals(0, new BigDecimal("0.022").compareTo(OrderExecutor.fillPrice("no", r)));
+        assertEquals(0, new BigDecimal("0.978").compareTo(OrderExecutor.fillPrice("yes", r)));
+        r.setAverageFillPrice(null);
+        assertNull(OrderExecutor.fillPrice("no", r));
+    }
 }

@@ -187,7 +187,7 @@ public class ApplyStrat2 {
         leg.done = leg.remaining <= 0;
         log.info("Hourly — BUY {} {} (strike ${}) | filled {} @ avg {} | {} left to buy",
                 leg.side.toUpperCase(), market.getTicker(), market.getFloor_strike(), filled,
-                response == null ? null : response.getAverageFillPrice(), leg.remaining);
+                OrderExecutor.fillPrice(leg.side, response), leg.remaining);
     }
 
     /** Half the hourly budget goes to each side. */

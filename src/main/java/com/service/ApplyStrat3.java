@@ -24,16 +24,18 @@ import java.time.Duration;
  *
  * Entry: while the market has between entryWindowStartMinutesLeft and entryWindowEndMinutesLeft
  * minutes remaining (e.g. 15 -> 12), if either side's ask drops to buyThreshold or below
- * (e.g. YES 0.30 / NO 0.70, or YES 0.70 / NO 0.30), buy that cheap side.
+ * (e.g. YES 0.30 / NO 0.70, or YES 0.70 / NO 0.30), buy that cheap side. Buys are limited at
+ * buyThreshold, so they take every offer up to it; after a partial fill the rest is bought on
+ * later updates (same side, still <= buyThreshold) until dollarsToSpend / buyThreshold contracts
+ * are held, the entry window ends, or selling starts. The entry price is the average fill.
  *
  * Exit: sell as soon as the bid for our side is at least entry + the required profit. The
- * required profit starts at takeProfit and shrinks linearly with time down to minTakeProfit
- * at takeProfitDecayEndMinutesLeft (e.g. +0.10 right after entry, +0.01 with 1 min left),
- * so the closer to close, the smaller the profit we'll accept (0.30 -> 0.31 near the end).
- * If it never gets there, the position is held to settlement.
+ * required profit starts at takeProfit and drops by takeProfitDecayPerMinute for every minute
+ * held, never below minTakeProfit. Once only forceExitMinutesLeft remain, whatever is still
+ * held is sold immediately into the existing bids, at a profit or a loss.
  *
  * Prices come from the live WebSocket order book (KalshiOrderBookStream), not REST polling.
- * At most one entry per market.
+ * At most one position per market.
  */
 @Slf4j
 @Service
@@ -43,8 +45,8 @@ import java.time.Duration;
 public class ApplyStrat3 {
     /** Emitted every second so the shrinking profit target is re-checked even when the book is quiet. */
     private static final String TIMER_TICK = "";
-    /** After a sell fills nothing, wait this long before retrying unless the best bid changes. */
-    private static final long EXIT_RETRY_BACKOFF_MS = 5_000;
+    /** After a buy/sell fills nothing, wait this long before retrying unless the price changes. */
+    private static final long RETRY_BACKOFF_MS = 5_000;
 
     private final FifteenMinMarketTracker marketTracker;
     private final OrderExecutor orderExecutor;
@@ -72,26 +74,44 @@ public class ApplyStrat3 {
     private boolean doneForMarket;
     /** Contracts we hold and are trying to exit, or null. */
     private Position position;
+    /** Ask at the last buy attempt that filled nothing, and when — used to back off retries. */
+    private BigDecimal unfilledBuyAtAsk;
+    private long unfilledBuyAtMillis;
     private Scheduler strategyThread;
     private Disposable bookSubscription;
 
     private static final class Position {
         final String ticker;
         final String side;
-        final BigDecimal entryPrice;
         final double entryMinutesLeft;
+        /** Contracts we want in total (budget / buyThreshold). */
+        final int targetContracts;
+        /** Contracts bought so far, their total cost, and the resulting average entry price. */
+        int bought;
+        BigDecimal cost = BigDecimal.ZERO;
+        BigDecimal entryPrice;
+        /** Contracts still held. */
         int remaining;
+        /** No more top-up buys: target reached, selling started, window over, or a buy errored. */
+        boolean buyingDone;
         /** Best bid at the last sell attempt that filled nothing, and when — used to back off retries. */
         BigDecimal unfilledAtBid;
         long unfilledAtMillis;
         boolean warnedNoBids;
 
-        Position(String ticker, String side, BigDecimal entryPrice, double entryMinutesLeft, int remaining) {
+        Position(String ticker, String side, double entryMinutesLeft, int targetContracts) {
             this.ticker = ticker;
             this.side = side;
-            this.entryPrice = entryPrice;
             this.entryMinutesLeft = entryMinutesLeft;
-            this.remaining = remaining;
+            this.targetContracts = targetContracts;
+        }
+
+        void addFill(int contracts, BigDecimal price) {
+            bought += contracts;
+            remaining += contracts;
+            cost = cost.add(price.multiply(BigDecimal.valueOf(contracts)));
+            entryPrice = cost.divide(BigDecimal.valueOf(bought), 4, RoundingMode.HALF_UP);
+            buyingDone = buyingDone || bought >= targetContracts;
         }
     }
 
@@ -137,9 +157,15 @@ public class ApplyStrat3 {
         if (book == null) {
             return;
         }
-        double minutesLeft = PriceUtils.secondsUntil(currentMarket.getClose_time()) / 60.0;
+        onSignalForBook(book, PriceUtils.secondsUntil(currentMarket.getClose_time()) / 60.0);
+    }
+
+    private void onSignalForBook(KalshiOrderBook book, double minutesLeft) {
         if (position != null) {
-            tryExit(book, minutesLeft);
+            tryTopUp(book, minutesLeft);
+            if (position != null) {
+                tryExit(book, minutesLeft);
+            }
         } else if (!doneForMarket) {
             tryEnter(book, minutesLeft);
         }
@@ -154,54 +180,108 @@ public class ApplyStrat3 {
         }
         currentMarket = market;
         doneForMarket = false;
+        unfilledBuyAtAsk = null;
         log.info("Strat3 — now trading {} (closes {})", market.getTicker(), market.getClose_time());
     }
 
+    private boolean inEntryWindow(double minutesLeft) {
+        return minutesLeft <= entryWindowStartMinutesLeft && minutesLeft >= entryWindowEndMinutesLeft;
+    }
+
     private void tryEnter(KalshiOrderBook book, double minutesLeft) {
-        if (minutesLeft > entryWindowStartMinutesLeft || minutesLeft < entryWindowEndMinutesLeft) {
+        if (!inEntryWindow(minutesLeft)) {
             return;
         }
         BigDecimal yesAsk = book.bestYesAsk();
         BigDecimal noAsk = book.bestNoAsk();
         if (yesAsk != null && yesAsk.compareTo(buyThreshold) <= 0) {
-            log.info("Strat3 — YES ask {} <= {} with {} min left | {}", yesAsk, buyThreshold,
-                    String.format("%.2f", minutesLeft), book);
-            enter("yes", yesAsk, minutesLeft);
+            buy("yes", yesAsk, book, minutesLeft);
         } else if (noAsk != null && noAsk.compareTo(buyThreshold) <= 0) {
-            log.info("Strat3 — NO ask {} <= {} with {} min left | {}", noAsk, buyThreshold,
-                    String.format("%.2f", minutesLeft), book);
-            enter("no", noAsk, minutesLeft);
+            buy("no", noAsk, book, minutesLeft);
         }
     }
 
-    /** Buys immediate-or-cancel at the current ask. Zero fill => try again on the next signal. */
-    private void enter(String side, BigDecimal ask, double minutesLeft) {
-        int count = (int) Math.floor(dollarsToSpend / ask.doubleValue());
+    /**
+     * After a partial fill, keep buying the same side while it's still at or below buyThreshold,
+     * until the target size is reached, the entry window ends, or we start selling.
+     */
+    private void tryTopUp(KalshiOrderBook book, double minutesLeft) {
+        if (position.buyingDone) {
+            return;
+        }
+        if (!inEntryWindow(minutesLeft)) {
+            position.buyingDone = true;
+            log.info("Strat3 — entry window over, holding {}/{} {} @ avg {}",
+                    position.bought, position.targetContracts, position.side, position.entryPrice);
+            return;
+        }
+        BigDecimal ask = book.bestAsk(position.side);
+        if (ask != null && ask.compareTo(buyThreshold) <= 0) {
+            buy(position.side, ask, book, minutesLeft);
+        }
+    }
+
+    /**
+     * Immediate-or-cancel buy limited at buyThreshold, not the current ask: it takes every contract
+     * offered at any price up to the threshold (filling at each offer's own price), so a thin
+     * best level doesn't cap the fill — and it can never pay more than the strategy allows.
+     * Zero fill => retry when the ask changes or after the backoff.
+     */
+    private void buy(String side, BigDecimal ask, KalshiOrderBook book, double minutesLeft) {
+        if (recentlyUnfilledBuyAt(ask)) {
+            return;
+        }
+        int target = (int) Math.floor(dollarsToSpend / buyThreshold.doubleValue());
+        int count = position == null ? target : position.targetContracts - position.bought;
         if (count < 1) {
-            log.warn("Strat3 — dollarsToSpend {} too small for ask {}", dollarsToSpend, ask);
+            log.warn("Strat3 — dollarsToSpend {} too small for buyThreshold {}", dollarsToSpend, buyThreshold);
             doneForMarket = true;
             return;
         }
         String ticker = currentMarket.getTicker();
-        CreateOrderV2Response buy;
+        log.info("Strat3 — {} ask {} <= {} with {} min left, buying up to {} | {}", side.toUpperCase(), ask,
+                buyThreshold, String.format("%.2f", minutesLeft), count, book);
+        CreateOrderV2Response response;
         try {
-            buy = orderExecutor.submit(ticker, side, "buy", count, ask, OrderExecutor.IMMEDIATE_OR_CANCEL);
+            response = orderExecutor.submit(ticker, side, "buy", count, buyThreshold, OrderExecutor.IMMEDIATE_OR_CANCEL);
         } catch (Exception e) {
-            // Unknown whether it reached the exchange — don't risk a double entry.
-            log.error("Strat3 — BUY {} {} x{} @ {} failed, skipping this market", side, ticker, count, ask, e);
+            // Unknown whether it reached the exchange — don't risk buying twice.
+            log.error("Strat3 — BUY {} {} x{} @ <= {} failed, no more buying this market", side, ticker, count, buyThreshold, e);
             doneForMarket = true;
+            if (position != null) {
+                position.buyingDone = true;
+            }
             return;
         }
-        int filled = filledCount(buy);
+        int filled = filledCount(response);
         if (filled == 0) {
-            log.info("Strat3 — BUY {} {} x{} @ {} got no fill, will retry", side, ticker, count, ask);
+            unfilledBuyAtAsk = ask;
+            unfilledBuyAtMillis = System.currentTimeMillis();
+            log.info("Strat3 — BUY {} {} x{} @ <= {} got no fill, retrying when the ask changes or in {}s",
+                    side, ticker, count, buyThreshold, RETRY_BACKOFF_MS / 1000);
             return;
         }
-        doneForMarket = true;
-        position = new Position(ticker, side, ask, minutesLeft, filled);
-        log.info("Strat3 — BOUGHT {} {} | filled {}/{} @ limit {} | orderId {} | target +{} (-{}/min, floor +{}), force exit at {} min left",
-                side, ticker, filled, count, ask, buy.getOrderId(),
-                requiredProfit(minutesLeft), takeProfitDecayPerMinute, minTakeProfit, forceExitMinutesLeft);
+        unfilledBuyAtAsk = null;
+        BigDecimal fillPrice = OrderExecutor.fillPrice(side, response);
+        if (fillPrice == null) {
+            fillPrice = buyThreshold; // worst case; never understates our cost
+        }
+        if (position == null) {
+            doneForMarket = true;
+            position = new Position(ticker, side, minutesLeft, target);
+        }
+        position.addFill(filled, fillPrice);
+        log.info("Strat3 — BOUGHT {} {} | +{} @ {} | holding {}/{} @ avg {} | orderId {} | target +{} (-{}/min, floor +{}), force exit at {} min left",
+                side, ticker, filled, fillPrice, position.bought, position.targetContracts, position.entryPrice,
+                response.getOrderId(), requiredProfit(minutesLeft), takeProfitDecayPerMinute, minTakeProfit,
+                forceExitMinutesLeft);
+    }
+
+    /** True if the last buy at this same ask filled nothing less than the backoff ago. */
+    private boolean recentlyUnfilledBuyAt(BigDecimal ask) {
+        return unfilledBuyAtAsk != null
+                && unfilledBuyAtAsk.compareTo(ask) == 0
+                && System.currentTimeMillis() - unfilledBuyAtMillis < RETRY_BACKOFF_MS;
     }
 
     /**
@@ -241,6 +321,7 @@ public class ApplyStrat3 {
                     position.side, position.ticker, bid, position.entryPrice, profit, required,
                     String.format("%.2f", minutesLeft));
         }
+        position.buyingDone = true; // once we start selling, stop topping up
         CreateOrderV2Response sell;
         try {
             sell = orderExecutor.submit(position.ticker, position.side, "sell", position.remaining, limit,
@@ -258,14 +339,14 @@ public class ApplyStrat3 {
             position.unfilledAtBid = bid;
             position.unfilledAtMillis = System.currentTimeMillis();
             log.info("Strat3 — SELL {} {} x{} @ {} got no fill, retrying when the bid changes or in {}s",
-                    position.side, position.ticker, position.remaining, limit, EXIT_RETRY_BACKOFF_MS / 1000);
+                    position.side, position.ticker, position.remaining, limit, RETRY_BACKOFF_MS / 1000);
             return;
         }
         position.unfilledAtBid = null;
         position.remaining -= filled;
         log.info("Strat3 — SOLD {} {} x{} | avg price {} (entry {}) | {} left",
                 position.side, position.ticker, filled,
-                sell == null ? null : sell.getAverageFillPrice(), position.entryPrice, position.remaining);
+                OrderExecutor.fillPrice(position.side, sell), position.entryPrice, position.remaining);
         if (position.remaining <= 0) {
             position = null;
         }
@@ -275,7 +356,7 @@ public class ApplyStrat3 {
     private boolean recentlyUnfilledAt(BigDecimal bid) {
         return position.unfilledAtBid != null
                 && position.unfilledAtBid.compareTo(bid) == 0
-                && System.currentTimeMillis() - position.unfilledAtMillis < EXIT_RETRY_BACKOFF_MS;
+                && System.currentTimeMillis() - position.unfilledAtMillis < RETRY_BACKOFF_MS;
     }
 
     /**
