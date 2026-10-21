@@ -67,6 +67,18 @@ public class KalshiOrderBook {
         return yesBids.isEmpty() ? BigDecimal.ZERO : yesBids.lastEntry().getValue();
     }
 
+    /** Highest bid for "yes" / "no", or null if that side has no bids. */
+    public synchronized BigDecimal bestBid(String side) {
+        NavigableMap<BigDecimal, BigDecimal> bids = book(side);
+        return bids.isEmpty() ? null : bids.lastKey();
+    }
+
+    /** Lowest bid for "yes" / "no" — a sell limited here sweeps every bid level. Null if no bids. */
+    public synchronized BigDecimal lowestBid(String side) {
+        NavigableMap<BigDecimal, BigDecimal> bids = book(side);
+        return bids.isEmpty() ? null : bids.firstKey();
+    }
+
     /** Copy of the YES bids, best (highest) price first. */
     public synchronized NavigableMap<BigDecimal, BigDecimal> yesBids() {
         return new TreeMap<>(yesBids).descendingMap();

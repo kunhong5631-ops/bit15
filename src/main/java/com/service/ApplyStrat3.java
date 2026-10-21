@@ -9,7 +9,6 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Profile;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
@@ -19,7 +18,6 @@ import reactor.core.scheduler.Schedulers;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Duration;
-import java.util.List;
 
 /**
  * Early-window mean-reversion scalp on the BTC 15-minute markets.
@@ -45,9 +43,10 @@ import java.util.List;
 public class ApplyStrat3 {
     /** Emitted every second so the shrinking profit target is re-checked even when the book is quiet. */
     private static final String TIMER_TICK = "";
-    private static final BigDecimal MIN_PRICE = new BigDecimal("0.01");
+    /** After a sell fills nothing, wait this long before retrying unless the best bid changes. */
+    private static final long EXIT_RETRY_BACKOFF_MS = 5_000;
 
-    private final KalshiService kalshiService;
+    private final FifteenMinMarketTracker marketTracker;
     private final OrderExecutor orderExecutor;
     private final KalshiOrderBookStream bookStream;
     // ─── Config ───────────────────────────────────────────────────────────────
@@ -82,6 +81,10 @@ public class ApplyStrat3 {
         final BigDecimal entryPrice;
         final double entryMinutesLeft;
         int remaining;
+        /** Best bid at the last sell attempt that filled nothing, and when — used to back off retries. */
+        BigDecimal unfilledAtBid;
+        long unfilledAtMillis;
+        boolean warnedNoBids;
 
         Position(String ticker, String side, BigDecimal entryPrice, double entryMinutesLeft, int remaining) {
             this.ticker = ticker;
@@ -117,46 +120,15 @@ public class ApplyStrat3 {
         strategyThread.dispose();
     }
 
-    /**
-     * Picks up the newly opened 15-min market as soon as it exists and switches the
-     * order-book stream over to it. Only hits REST when the event ticker changes.
-     */
-    @Scheduled(fixedDelayString = "${strat3.marketRefreshMs}")
-    public synchronized void refreshMarket() {
-        String eventTicker = kalshiService.latestBtc15MinEventTicker();
-        if (currentMarket != null && eventTicker.equals(currentMarket.getEvent_ticker())) {
-            return;
-        }
-        List<Market> markets;
-        try {
-            markets = kalshiService.getEventMarkets(eventTicker);
-        } catch (Exception e) {
-            log.warn("Strat3 — failed to load market {}: {}", eventTicker, e.getMessage());
-            return;
-        }
-        if (markets.isEmpty()) {
-            return; // not listed yet, retry next tick
-        }
-        Market market = markets.getFirst();
-        if (currentMarket != null) {
-            bookStream.untrack(currentMarket.getTicker());
-        }
-        if (position != null) {
-            log.info("Strat3 — {} x{} {} never hit its target, held to settlement",
-                    position.ticker, position.remaining, position.side);
-            position = null;
-        }
-        currentMarket = market;
-        doneForMarket = false;
-        bookStream.track(market.getTicker());
-        log.info("Strat3 — now watching {} (closes {})", market.getTicker(), market.getClose_time());
-    }
-
     // ─── Strat ───────────────────────────────────────────────────────────────
 
     private synchronized void onSignal(String ticker) {
-        if (currentMarket == null) {
+        Market market = marketTracker.current();
+        if (market == null) {
             return;
+        }
+        if (currentMarket == null || !market.getTicker().equals(currentMarket.getTicker())) {
+            onNewMarket(market);
         }
         if (!ticker.equals(TIMER_TICK) && !ticker.equals(currentMarket.getTicker())) {
             return;
@@ -171,6 +143,18 @@ public class ApplyStrat3 {
         } else if (!doneForMarket) {
             tryEnter(book, minutesLeft);
         }
+    }
+
+    /** The tracker rolled to the next market: anything still held settles on its own. */
+    private void onNewMarket(Market market) {
+        if (position != null) {
+            log.info("Strat3 — {} x{} {} never hit its target, held to settlement",
+                    position.ticker, position.remaining, position.side);
+            position = null;
+        }
+        currentMarket = market;
+        doneForMarket = false;
+        log.info("Strat3 — now trading {} (closes {})", market.getTicker(), market.getClose_time());
     }
 
     private void tryEnter(KalshiOrderBook book, double minutesLeft) {
@@ -225,23 +209,28 @@ public class ApplyStrat3 {
      * At/after forceExitMinutesLeft: dump everything into whatever bids exist, profit or loss.
      */
     private void tryExit(KalshiOrderBook book, double minutesLeft) {
-        BigDecimal bid = position.side.equals("yes") ? book.bestYesBid() : book.bestNoBid();
+        BigDecimal bid = book.bestBid(position.side);
         if (bid == null) {
-            if (minutesLeft <= forceExitMinutesLeft) {
-                log.warn("Strat3 — force exit wanted but no {} bids on {}, will retry",
+            if (minutesLeft <= forceExitMinutesLeft && !position.warnedNoBids) {
+                position.warnedNoBids = true;
+                log.warn("Strat3 — force exit wanted but no {} bids on {}, waiting for one",
                         position.side, position.ticker);
             }
+            return;
+        }
+        if (recentlyUnfilledAt(bid)) {
             return;
         }
         BigDecimal profit = bid.subtract(position.entryPrice);
         BigDecimal limit;
         if (minutesLeft <= forceExitMinutesLeft) {
-            // Limit at the minimum price sweeps every bid level (fills happen at the bids' own
-            // prices), so this sells as much as the book can absorb right now.
-            limit = MIN_PRICE;
-            log.warn("Strat3 — FORCE EXIT {} {} x{} with {} min left | best bid {} (entry {}, {} each)",
+            // Limit at the lowest bid sweeps every level (fills happen at each bid's own price),
+            // so this sells as much as the book can absorb right now. Markets can quote below
+            // a cent near 0/1, so a fixed floor like 0.01 could sit above every bid.
+            limit = book.lowestBid(position.side);
+            log.warn("Strat3 — FORCE EXIT {} {} x{} with {} min left | bids {} down to {} (entry {}, {} each at best)",
                     position.side, position.ticker, position.remaining, String.format("%.2f", minutesLeft),
-                    bid, position.entryPrice, profit);
+                    bid, limit, position.entryPrice, profit);
         } else {
             BigDecimal required = requiredProfit(minutesLeft);
             if (profit.compareTo(required) < 0) {
@@ -263,6 +252,16 @@ public class ApplyStrat3 {
             return;
         }
         int filled = filledCount(sell);
+        if (filled == 0) {
+            // The bid was gone by the time the order arrived. Don't hammer the exchange:
+            // retry when the best bid changes or after the backoff.
+            position.unfilledAtBid = bid;
+            position.unfilledAtMillis = System.currentTimeMillis();
+            log.info("Strat3 — SELL {} {} x{} @ {} got no fill, retrying when the bid changes or in {}s",
+                    position.side, position.ticker, position.remaining, limit, EXIT_RETRY_BACKOFF_MS / 1000);
+            return;
+        }
+        position.unfilledAtBid = null;
         position.remaining -= filled;
         log.info("Strat3 — SOLD {} {} x{} | avg price {} (entry {}) | {} left",
                 position.side, position.ticker, filled,
@@ -270,6 +269,13 @@ public class ApplyStrat3 {
         if (position.remaining <= 0) {
             position = null;
         }
+    }
+
+    /** True if the last sell attempt at this same best bid filled nothing less than the backoff ago. */
+    private boolean recentlyUnfilledAt(BigDecimal bid) {
+        return position.unfilledAtBid != null
+                && position.unfilledAtBid.compareTo(bid) == 0
+                && System.currentTimeMillis() - position.unfilledAtMillis < EXIT_RETRY_BACKOFF_MS;
     }
 
     /**

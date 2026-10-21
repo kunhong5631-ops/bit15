@@ -3,29 +3,52 @@ package com.service;
 import com.Interface.PriceUpdatable;
 import com.model.kalshi.*;
 import com.util.PriceUtils;
+import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Profile;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import reactor.core.Disposable;
+import reactor.core.publisher.Flux;
+import reactor.core.scheduler.Scheduler;
+import reactor.core.scheduler.Schedulers;
 
 import java.math.BigDecimal;
-import java.util.List;
+import java.time.Duration;
 
 import static com.util.PriceUtils.payoutRatio;
 
+/**
+ * Last-minute high-multiplier play on the BTC 15-minute markets.
+ *
+ * While the market has between yoloWindowStartSecondsLeft and yoloWindowEndSecondsLeft
+ * seconds remaining (e.g. 80 -> 15), if BTC is within yoloPriceRange of the market's strike
+ * and one side pays more than yoloMultiplier x, buy that side once.
+ *
+ * Driven by the live WebSocket order book and a 1-second tick rather than cron jobs;
+ * the current market comes from FifteenMinMarketTracker.
+ */
 @Slf4j
 @Service
 @Profile("fifteen-min")
 @ConditionalOnProperty(name = "strat1.enabled", havingValue = "true", matchIfMissing = true)
 @RequiredArgsConstructor
 public class ApplyStrat implements PriceUpdatable {
+    /** Emitted every second so the time window is checked even when the book is quiet. */
+    private static final String TIMER_TICK = "";
+
     private final FetchCrypto fetchCrypto;
-    private final KalshiService kalshiService;
     private final OrderExecutor orderExecutor;
+    private final KalshiOrderBookStream bookStream;
+    private final FifteenMinMarketTracker marketTracker;
     // ─── Config ───────────────────────────────────────────────────────────────
+    @Value("${strat.yoloWindowStartSecondsLeft}")
+    private long yoloWindowStartSecondsLeft;
+    @Value("${strat.yoloWindowEndSecondsLeft}")
+    private long yoloWindowEndSecondsLeft;
     @Value("${strat.buyPercentDiff}")
     private double buyPercentDiff;
     @Value("${strat.yoloPriceRange}")
@@ -66,71 +89,110 @@ public class ApplyStrat implements PriceUpdatable {
     private volatile boolean bitcoinPriceFetchedFromOtherSource = false;
     private volatile Double medianBitCoinPriceFromOtherSource;
     private OpenPosition currentPosition;
-    // ─── Scheduled Jobs ───────────────────────────────────────────────────────
+    /** Logged once per market so the window opening is visible without per-second spam. */
+    private boolean windowOpenLogged;
+    private Scheduler strategyThread;
+    private Disposable signalSubscription;
 
-    /**
-     * :01, :16, :31, :46 — snapshot baseline price and load market
-     */
-    @Scheduled(cron = "${schedule.cron.on-the-quarter}", zone = "${schedule.timezone}")
-    private void runOnQuarter() {
-        currentMarket = fetchCurrentMarket();
-        baselinePrice = currentMarket.getFloor_strike();
-        if (bought) {
-            this.bought = false;
-        }
-        log.info("Quarter tick — baseline: ${}", baselinePrice);
-        priceReceived = false;
-        bitcoinPriceFetchedFromOtherSource = false;
+    // ─── Lifecycle ────────────────────────────────────────────────────────────
+
+    @PostConstruct
+    public void start() {
+        // Same model as ApplyStrat3: buy() blocks, so signals are handled on one
+        // blocking-capable thread, newest signal only if an order call is slow.
+        strategyThread = Schedulers.newBoundedElastic(1, Integer.MAX_VALUE, "strat1");
+        signalSubscription = Flux.merge(
+                        bookStream.updates(),
+                        Flux.interval(Duration.ofSeconds(1)).map(t -> TIMER_TICK))
+                .onBackpressureLatest()
+                .publishOn(strategyThread, 1)
+                .subscribe(this::onSignal,
+                        e -> log.error("Strat1 subscription died", e));
     }
 
-    // :14:07 to 15 , :29:07 to 30, :44:07 to 45:, :59:07 to 60 — last-minute high-multiplier play //
-    // priceReceived is placed to fix the below issue but the first interval i.e 14:07, 29:07 will be skipped - fix
-    @Scheduled(cron = "${schedule.cron.window-first}", zone = "${schedule.timezone}")
-    @Scheduled(cron = "${schedule.cron.window-second}", zone = "${schedule.timezone}")
-    private void runYolo() {
-        if (!priceReceived) {
-            log.info("Yolo skipped — BRT price not yet received");
+    @PreDestroy
+    public void stop() {
+        signalSubscription.dispose();
+        strategyThread.dispose();
+    }
+
+    // ─── Signals ──────────────────────────────────────────────────────────────
+
+    private synchronized void onSignal(String ticker) {
+        Market market = marketTracker.current();
+        if (market == null) {
             return;
         }
-        currentMarket = fetchCurrentMarket(); // fetch fresh market
-        if (currentMarket == null) {
-            log.info("Yolo skipped — market not found");
+        if (currentMarket == null || !market.getTicker().equals(currentMarket.getTicker())) {
+            onNewMarket(market);
+        }
+        currentMarket = market; // picks up floor_strike once Kalshi publishes it
+        if (!ticker.equals(TIMER_TICK) && !ticker.equals(market.getTicker())) {
             return;
         }
-        if (baselinePrice == null) {
-            baselinePrice = currentMarket.getFloor_strike();
+        long secondsLeft = PriceUtils.secondsUntil(market.getClose_time());
+        if (secondsLeft > yoloWindowStartSecondsLeft || secondsLeft < yoloWindowEndSecondsLeft) {
+            return;
+        }
+        if (baselinePrice == null && market.getFloor_strike() != null) {
+            baselinePrice = market.getFloor_strike();
             log.info("Setting the baseline price to ${}", baselinePrice);
         }
-        // if already bought, run safeguard function to prep selling
-        if (this.bought) {
-            log.info("yolo skipped - already bought - safe guarding this order");
-//            safeGuard();
+        KalshiOrderBook book = bookStream.getBook(market.getTicker());
+        if (!windowOpenLogged) {
+            windowOpenLogged = true;
+            log.info("Yolo window open — {}s left | baseline ${} | BRTI {} | {}",
+                    secondsLeft, baselinePrice, priceReceived ? "$" + brtPrice : "not received yet", book);
+        }
+        if (!priceReceived || baselinePrice == null || book == null) {
             return;
         }
-        yolo();
+        // if already bought, safeguard would handle the exit
+        if (this.bought) {
+//            safeGuard(book);
+            return;
+        }
+        yolo(book);
+    }
+
+    /** Fresh market: reset per-market state; the strike is the new baseline. */
+    private void onNewMarket(Market market) {
+        baselinePrice = market.getFloor_strike();
+        bought = false;
+        priceReceived = false; // wait for a BRTI price from this market's period
+        bitcoinPriceFetchedFromOtherSource = false;
+        windowOpenLogged = false;
+        log.info("New market {} — baseline: ${}", market.getTicker(), baselinePrice);
     }
 
     // ─── Strat ───────────────────────────────────────────────────────────────
-    private void yolo() {
+    private void yolo(KalshiOrderBook book) {
+        BigDecimal yesAskDollars = book.bestYesAsk();
+        BigDecimal noAskDollars = book.bestNoAsk();
+        if (yesAskDollars == null || noAskDollars == null) {
+            return;
+        }
         double price = this.brtPrice;
-        log.info("Current Market: {}", currentMarket);
-        double yesAsk = Double.parseDouble(currentMarket.getYes_ask_dollars());
-        double noAsk = Double.parseDouble(currentMarket.getNo_ask_dollars());
+        double yesAsk = yesAskDollars.doubleValue();
+        double noAsk = noAskDollars.doubleValue();
         double yesPriceWithSlippage = PriceUtils.withSlippage(yesAsk, slippageCents);
         double noPriceWithSlippage = PriceUtils.withSlippage(noAsk, slippageCents);
         double yesPayoutRatio = payoutRatio(yesAsk);
         double noPayoutRatio = payoutRatio(noAsk);
         double priceDelta = Math.abs(price - baselinePrice);
-        log.info("Yolo — delta: {} | yes ask: {} - yes: {}x | no ask: {} - no: {}x", priceDelta, yesAsk, yesPayoutRatio, noAsk, noPayoutRatio);
+        // Evaluated on every book change, so the routine checks are DEBUG
+        log.debug("Yolo — delta: {} | yes ask: {} - yes: {}x | no ask: {} - no: {}x", priceDelta, yesAsk, yesPayoutRatio, noAsk, noPayoutRatio);
         if (priceDelta > yoloPriceRange) {
-            log.info("Yolo skipped — price delta {} exceeds range {}", priceDelta, yoloPriceRange);
+            log.debug("Yolo skipped — price delta {} exceeds range {}", priceDelta, yoloPriceRange);
             return;
         }
         if (yesPayoutRatio > yoloMultiplier) {
-            buy(currentMarket, "yes", (int) Math.floor(yoloPriceToSpend / yesPriceWithSlippage), currentMarket.getYes_ask_dollars());
+            log.info("Yolo — BUY yes | delta: {} | yes ask: {} ({}x) | {}", priceDelta, yesAsk, yesPayoutRatio, book);
+            buy(currentMarket, "yes", (int) Math.floor(yoloPriceToSpend / yesPriceWithSlippage), yesAskDollars);
             this.bought = true;
         } else if (noPayoutRatio > yoloMultiplier) {
-            buy(currentMarket, "no", (int) Math.floor(yoloPriceToSpend / noPriceWithSlippage), currentMarket.getNo_ask_dollars());
+            log.info("Yolo — BUY no | delta: {} | no ask: {} ({}x) | {}", priceDelta, noAsk, noPayoutRatio, book);
+            buy(currentMarket, "no", (int) Math.floor(yoloPriceToSpend / noPriceWithSlippage), noAskDollars);
             this.bought = true;
         }
     }
@@ -143,8 +205,8 @@ public class ApplyStrat implements PriceUpdatable {
 
     // ─── Orders ───────────────────────────────────────────────────────────────
 
-    private void buy(Market market, String side, Integer count, String price) {
-        OpenPosition position = orderExecutor.buy(market.getTicker(), side, count, new BigDecimal(price));
+    private void buy(Market market, String side, Integer count, BigDecimal price) {
+        OpenPosition position = orderExecutor.buy(market.getTicker(), side, count, price);
         if (position != null) {
             currentPosition = position;
         }
@@ -161,14 +223,16 @@ public class ApplyStrat implements PriceUpdatable {
     }
 
     //leaveOnBadMultiplierTime is set to 0 and leaveOnGoodMultiplierTime is set to 99999 cuz they are not applicable for now
-    private void safeGuard() {
+    private void safeGuard(KalshiOrderBook book) {
         if (currentMarket == null || currentOrder == null) return;
+        BigDecimal yesAsk = book.bestYesAsk();
+        BigDecimal noAsk = book.bestNoAsk();
+        if (yesAsk == null || noAsk == null) return;
         double price = this.brtPrice;
         double priceDelta = Math.abs(price - baselinePrice);
         long secondsLeft = PriceUtils.secondsUntil(currentMarket.getClose_time());
         boolean isYes = "yes".equalsIgnoreCase(currentOrder.getOutcomeSide());
-        double currentMarketPayout = isYes ? payoutRatio(Double.parseDouble(currentMarket.getYes_ask_dollars()))
-                : payoutRatio(Double.parseDouble(currentMarket.getNo_ask_dollars()));
+        double currentMarketPayout = isYes ? payoutRatio(yesAsk.doubleValue()) : payoutRatio(noAsk.doubleValue());
         double entryPrice = isYes
                 ? Double.parseDouble(currentOrder.getYesPriceDollars())
                 : Double.parseDouble(currentOrder.getNoPriceDollars());
@@ -195,17 +259,6 @@ public class ApplyStrat implements PriceUpdatable {
             log.info("Taking profit — {}s left | ratio: {} | profit: {}", secondsLeft, currentMarketPayout, percentReturn);
             sell();
         }
-    }
-
-    // ─── Helpers ──────────────────────────────────────────────────────────────
-    private Market fetchCurrentMarket() {
-        String eventTicker = kalshiService.latestBtc15MinEventTicker();
-        List<Market> markets = kalshiService.getEventMarkets(eventTicker);
-        if (markets.isEmpty()) {
-            log.warn("No market found for ticker: {}", eventTicker);
-            return null;
-        }
-        return markets.getFirst();
     }
 
     // update Latest Price

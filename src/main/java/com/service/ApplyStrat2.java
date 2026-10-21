@@ -1,220 +1,202 @@
 package com.service;
 
-import com.Interface.PriceUpdatable;
 import com.model.kalshi.*;
-import com.util.PriceUtils;
 import jakarta.annotation.PostConstruct;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Profile;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
-import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 
 import java.math.BigDecimal;
+import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Optional;
 
-import static com.util.PriceUtils.payoutRatio;
-
+/**
+ * Hourly tail-ticket strategy on the BTC 1-hour markets (KXBTCD).
+ *
+ * Each hourly event has one "BTC at or above $X" market per strike. YES gets cheaper as the
+ * strike rises and NO gets cheaper as it falls. At the start of every hour (within
+ * entryWindowMinutes of the event opening) this buys:
+ *  - YES on the first (lowest) strike whose YES ask is at most targetPrice (e.g. 1c), and
+ *  - NO on the first (highest) strike whose NO ask is at most targetPrice,
+ * spending at most maxSpendPerHour dollars in total, split evenly between the two sides.
+ * Both are held to settlement.
+ */
 @Slf4j
 @Service
 @Profile("one-hour")
 @RequiredArgsConstructor
-public class ApplyStrat2 implements PriceUpdatable {
-    private final FetchCrypto fetchCrypto;
+public class ApplyStrat2 {
     private final KalshiService kalshiService;
-    private final VolatilityEstimator volatilityEstimator;
     private final OrderExecutor orderExecutor;
     // ─── Config ───────────────────────────────────────────────────────────────
-    @Value("${strat.hourly.priceRange}")
-    private int yoloPriceRange;
-    @Value("${strat.hourly.multiplier}")
-    private double yoloMultiplier;
-    @Value("${strat.hourly.priceToSpend}")
-    private int yoloPriceToSpend;
-    @Value("${strat.hourly.minEdge}")
-    private double minEdge;
-    @Value("${strat.slippageCents}")
-    private double slippageCents;
-    // ─── State ────────────────────────────────────────────────────────────────
-    private volatile List<Market> currentMarket;
-    private volatile Double brtPrice;
-    private volatile boolean bought = false;
-    private volatile boolean priceReceived = false;
-    private OpenPosition currentPosition;
+    @Value("${strat.hourly.targetPrice}")
+    private BigDecimal targetPrice;
+    @Value("${strat.hourly.maxSpendPerHour}")
+    private BigDecimal maxSpendPerHour;
+    @Value("${strat.hourly.entryWindowMinutes}")
+    private long entryWindowMinutes;
+    // ─── State (guarded by "this") ────────────────────────────────────────────
+    private String eventTicker;
+    private OffsetDateTime eventOpenTime;
+    private Leg yesLeg;
+    private Leg noLeg;
 
-    /**
-     * Logs the active config once at startup - useful for confirming the right
-     * properties profile actually loaded before the bot starts trading.
-     */
+    /** One side's buying for the current hour. */
+    private static final class Leg {
+        final String side;
+        int remaining;
+        boolean done;
+
+        Leg(String side, int contracts) {
+            this.side = side;
+            this.remaining = contracts;
+            this.done = contracts <= 0;
+        }
+    }
+
     @PostConstruct
     public void logStartupConfig() {
-        log.info("ApplyStrat2 (one-hour) initialized | priceRange: {} | multiplier: {}x | " +
-                        "priceToSpend: ${} | minEdge: {} | slippage: {}c",
-                yoloPriceRange, yoloMultiplier, yoloPriceToSpend, minEdge, slippageCents);
-    }
-    // ─── Scheduled Jobs ───────────────────────────────────────────────────────
-
-    /**
-     * Snapshot the market list and reset the volatility window at the top of each hour.
-     */
-    @Scheduled(cron = "${schedule.cron.on-the-quarter}", zone = "${schedule.timezone}")
-    public void runOnQuarter() {
-        log.info("Hour tick triggered — refreshing market list and resetting state");
-        currentMarket = fetchCurrentMarket();
-        if (currentMarket != null) {
-            log.info("Loaded {} markets for this hour", currentMarket.size());
-        }
-        if (bought) {
-            log.info("Clearing stale 'bought' flag from previous hour");
-            this.bought = false;
-        }
-        volatilityEstimator.reset();
-        priceReceived = false;
-        log.info("Hour tick complete — baseline state reset, volatility window cleared");
+        log.info("ApplyStrat2 (one-hour) initialized | buy first YES/NO at <= ${} | max ${} per hour = {} contracts per side | first {} min of each hour",
+                targetPrice, maxSpendPerHour, contractsPerSide(), entryWindowMinutes);
     }
 
-    @Scheduled(cron = "${schedule.cron.window-first}", zone = "${schedule.timezone}")
-    @Scheduled(cron = "${schedule.cron.window-second}", zone = "${schedule.timezone}")
-    public synchronized void runYolo() {
-        log.debug("runYolo triggered — priceReceived: {}, bought: {}", priceReceived, bought);
-        if (!priceReceived) {
-            log.info("Yolo skipped — BRT price not yet received");
+    // ─── Scan ─────────────────────────────────────────────────────────────────
+
+    @Scheduled(fixedDelayString = "${strat.hourly.scanMs}")
+    public synchronized void scan() {
+        String latest = kalshiService.latestBtc1HourEventTicker();
+        if (!latest.equals(eventTicker)) {
+            startHour(latest);
+        }
+        if (yesLeg.done && noLeg.done) {
             return;
         }
-        currentMarket = fetchCurrentMarket(); // fetch fresh market
-        if (currentMarket == null || currentMarket.isEmpty()) {
-            log.info("Yolo skipped — market not found");
+        // Once the open time is known, skip REST calls entirely outside the window
+        if (eventOpenTime != null && Instant.now().isAfter(windowEnd())) {
+            closeWindow();
             return;
         }
-        // if already bought, safeguard handles exits separately (see note below)
-        if (this.bought) {
-            log.info("yolo skipped - already bought - safe guarding this order");
+        List<Market> markets;
+        try {
+            markets = kalshiService.getEventMarkets(eventTicker);
+        } catch (Exception e) {
+            log.warn("Hourly — failed to load {}: {}", eventTicker, e.getMessage());
             return;
         }
-        yolo();
+        if (markets.isEmpty()) {
+            return; // not listed yet, retry next scan
+        }
+        if (eventOpenTime == null) {
+            eventOpenTime = markets.getFirst().getOpen_time();
+            if (Instant.now().isAfter(windowEnd())) {
+                closeWindow(); // e.g. app started mid-hour
+                return;
+            }
+        }
+        if (!yesLeg.done) {
+            firstYesAtTarget(markets).ifPresent(m -> buy(yesLeg, m));
+        }
+        if (!noLeg.done) {
+            firstNoAtTarget(markets).ifPresent(m -> buy(noLeg, m));
+        }
     }
 
-    // ─── Strat ───────────────────────────────────────────────────────────────
-    private void yolo() {
-        double price = this.brtPrice;
-        Market market = getClosestMarket(currentMarket, price);
-        if (market == null) {
-            log.info("Yolo skipped — no market found near price {}", price);
-            return;
-        }
-        log.debug("Closest market selected — ticker: {} | strike: {}", market.getTicker(), market.getFloor_strike());
-        double yesAsk = Double.parseDouble(market.getYes_ask_dollars());
-        double noAsk = Double.parseDouble(market.getNo_ask_dollars());
-        double yesPriceWithSlippage = PriceUtils.withSlippage(yesAsk, slippageCents);
-        double noPriceWithSlippage = PriceUtils.withSlippage(noAsk, slippageCents);
-        Double sigma = volatilityEstimator.sigmaPerSqrtSecond();
-        if (sigma == null) {
-            log.info("Yolo skipped — not enough vol data yet ({} ticks)", volatilityEstimator.tickCount());
-            return;
-        }
-        long secondsRemaining = PriceUtils.secondsUntil(market.getClose_time());
-        if (secondsRemaining <= 0) {
-            log.warn("Yolo skipped — market already closed or clock skew (secondsRemaining={})", secondsRemaining);
-            return;
-        }
-        double distanceToStrike = Math.abs(price - market.getFloor_strike());
-        if (distanceToStrike > yoloPriceRange) {
-            log.info("Yolo skipped — distance to strike {} exceeds range {}", distanceToStrike, yoloPriceRange);
-            return;
-        }
-        Double probYes = GbmProbabilityModel.probAboveStrike(price, market.getFloor_strike(), sigma, secondsRemaining);
-        if (probYes == null) {
-            log.warn("Yolo skipped — GBM model returned null probability (sigma={}, secondsRemaining={})", sigma, secondsRemaining);
-            return;
-        }
-        double probNo = 1.0 - probYes;
-        double yesPayoutRatio = payoutRatio(yesAsk);
-        double noPayoutRatio = payoutRatio(noAsk);
-        double yesEdge = GbmProbabilityModel.edge(probYes, yesAsk);
-        double noEdge = GbmProbabilityModel.edge(probNo, noAsk);
-        log.info("Yolo — price: {} | strike: {} | secsLeft: {} | probYes: {} | yesAsk: {} ({}x, edge {}) | noAsk: {} ({}x, edge {})",
-                price, market.getFloor_strike(), secondsRemaining,
-                String.format("%.3f", probYes),
-                yesAsk, String.format("%.2f", yesPayoutRatio), String.format("%.3f", yesEdge),
-                noAsk, String.format("%.2f", noPayoutRatio), String.format("%.3f", noEdge));
-        // pick whichever side has the bigger edge, not just "whichever check runs first"
-        if (yesEdge > minEdge && yesEdge >= noEdge) {
-            buy(market, "yes", (int) Math.floor(yoloPriceToSpend / yesPriceWithSlippage),
-                    String.format("%.4f", yesPriceWithSlippage));
-            this.bought = true;
-        } else if (noEdge > minEdge && noEdge > yesEdge) {
-            buy(market, "no", (int) Math.floor(yoloPriceToSpend / noPriceWithSlippage),
-                    String.format("%.4f", noPriceWithSlippage));
-            this.bought = true;
-        } else {
-            log.info("Decision: SKIP — neither side clears minEdge {} (yesEdge: {}, noEdge: {})", minEdge, yesEdge, noEdge);
+    private void startHour(String ticker) {
+        eventTicker = ticker;
+        eventOpenTime = null;
+        int contracts = contractsPerSide();
+        yesLeg = new Leg("yes", contracts);
+        noLeg = new Leg("no", contracts);
+        log.info("Hourly — new event {} | buying up to {} YES and {} NO at <= ${}",
+                ticker, contracts, contracts, targetPrice);
+    }
+
+    private void closeWindow() {
+        for (Leg leg : List.of(yesLeg, noLeg)) {
+            if (!leg.done) {
+                log.info("Hourly — entry window over for {}, {} {} contracts left unbought",
+                        eventTicker, leg.remaining, leg.side.toUpperCase());
+                leg.done = true;
+            }
         }
     }
+
+    // ─── Market selection ─────────────────────────────────────────────────────
+
+    /** Lowest strike whose YES can be bought at or below targetPrice. */
+    Optional<Market> firstYesAtTarget(List<Market> markets) {
+        return markets.stream()
+                .filter(this::isAboveMarket)
+                .filter(m -> atOrBelowTarget(m.getYes_ask_dollars()))
+                .min(Comparator.comparingDouble(Market::getFloor_strike));
+    }
+
+    /** Highest strike whose NO can be bought at or below targetPrice. */
+    Optional<Market> firstNoAtTarget(List<Market> markets) {
+        return markets.stream()
+                .filter(this::isAboveMarket)
+                .filter(m -> atOrBelowTarget(m.getNo_ask_dollars()))
+                .max(Comparator.comparingDouble(Market::getFloor_strike));
+    }
+
+    private boolean isAboveMarket(Market m) {
+        return "greater".equals(m.getStrike_type()) && m.getFloor_strike() != null;
+    }
+
+    /** Ask exists (> 0) and is at most targetPrice. */
+    private boolean atOrBelowTarget(String askDollars) {
+        if (askDollars == null) {
+            return false;
+        }
+        BigDecimal ask = new BigDecimal(askDollars);
+        return ask.signum() > 0 && ask.compareTo(targetPrice) <= 0;
+    }
+
     // ─── Orders ───────────────────────────────────────────────────────────────
 
-    private void buy(Market market, String side, Integer count, String price) {
-        OpenPosition position = orderExecutor.buy(market.getTicker(), side, count, new BigDecimal(price));
-        if (position != null) {
-            currentPosition = position;
-        }
-    }
-
-    private void sell() {
-        if (currentPosition == null) {
-            log.warn("SELL skipped - currentPosition is null");
+    /**
+     * Immediate-or-cancel buy limited at targetPrice, so it never pays more even if the
+     * listed ask moved. Partial/zero fills retry on the next scan while the window is open.
+     */
+    private void buy(Leg leg, Market market) {
+        CreateOrderV2Response response;
+        try {
+            response = orderExecutor.submit(market.getTicker(), leg.side, "buy", leg.remaining, targetPrice,
+                    OrderExecutor.IMMEDIATE_OR_CANCEL);
+        } catch (Exception e) {
+            // Unknown whether it reached the exchange — don't risk buying twice.
+            log.error("Hourly — BUY {} {} x{} @ {} failed, stopping this side for the hour",
+                    leg.side, market.getTicker(), leg.remaining, targetPrice, e);
+            leg.done = true;
             return;
         }
-        // exits at your own fill price; could fetch the current market price instead
-        orderExecutor.sell(currentPosition);
-        currentPosition = null;
-    }
-    // NOTE: no exit/safeguard logic exists yet for this strategy - sell() and a
-    // continuous safeGuard()-equivalent (bound to schedule.cron.safe-handle,
-    // same as the 15-min service) still need to be added before this runs
-    // unattended with real money. Flagging again since it's easy to lose track
-    // of across all the changes made in this conversation.
-
-    // ─── Helpers ──────────────────────────────────────────────────────────────
-    private List<Market> fetchCurrentMarket() {
-        String eventTicker = kalshiService.latestBtc1HourEventTicker();
-        log.debug("Fetching market for ticker: {}", eventTicker);
-        List<Market> markets = kalshiService.getEventMarkets(eventTicker);
-        if (markets.isEmpty()) {
-            log.warn("No market found for ticker: {}", eventTicker);
-            return null;
+        int filled = response == null || response.getFillCount() == null
+                ? 0 : (int) Math.floor(Double.parseDouble(response.getFillCount()));
+        if (filled == 0) {
+            log.debug("Hourly — BUY {} {} x{} @ {} got no fill, retrying next scan",
+                    leg.side, market.getTicker(), leg.remaining, targetPrice);
+            return;
         }
-        log.debug("Fetched {} markets for ticker {}", markets.size(), eventTicker);
-        return markets;
+        leg.remaining -= filled;
+        leg.done = leg.remaining <= 0;
+        log.info("Hourly — BUY {} {} (strike ${}) | filled {} @ avg {} | {} left to buy",
+                leg.side.toUpperCase(), market.getTicker(), market.getFloor_strike(), filled,
+                response == null ? null : response.getAverageFillPrice(), leg.remaining);
     }
 
-    /**
-     * Finds the market whose strike is closest to the current price.
-     * Doesn't assume strike spacing, ordering, or a ".99" convention -
-     * just searches directly, so it can't be thrown off if Kalshi changes any of that.
-     */
-    private Market getClosestMarket(List<Market> markets, double bitcoinPrice) {
-        if (markets == null || markets.isEmpty()) {
-            log.warn("getClosestMarket called with empty/null market list");
-            return null;
-        }
-        return markets.stream()
-                .min(Comparator.comparingDouble(m -> Math.abs(m.getFloor_strike() - bitcoinPrice)))
-                .orElse(null);
+    /** Half the hourly budget goes to each side. */
+    private int contractsPerSide() {
+        BigDecimal perSide = maxSpendPerHour.divide(BigDecimal.valueOf(2));
+        return perSide.divideToIntegralValue(targetPrice).intValue();
     }
 
-
-    // update Latest Price
-    public void updateBrtiPrice(Double price) {
-        volatilityEstimator.addTick(price);
-        brtPrice = price;
-        boolean wasFirstTick = !priceReceived;
-        priceReceived = true;
-        if (wasFirstTick) {
-            log.info("First BTC price tick received for this hour: {}", price);
-        } else {
-            log.debug("BTC price: {}", price);
-        }
+    private Instant windowEnd() {
+        return eventOpenTime.toInstant().plusSeconds(entryWindowMinutes * 60);
     }
 }

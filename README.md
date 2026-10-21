@@ -6,11 +6,11 @@ A Spring Boot bot that trades Kalshi's Bitcoin prediction markets: the **15-minu
 
 | Strategy                    | Profile       | Market | Idea                                                                                                                                                                                                                 |
 | --------------------------- | ------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ApplyStrat` (yolo)         | `fifteen-min` | 15-min | In the last ~2 minutes, if BTC is still within `yoloPriceRange` of the baseline and one side pays more than `yoloMultiplier`x, buy that side.                                                                        |
-| `ApplyStrat2`               | `one-hour`    | Hourly | Picks the strike closest to the current price, prices it with a driftless GBM model using live volatility, and buys the side whose edge exceeds `minEdge`.                                                           |
+| `ApplyStrat` (yolo)         | `fifteen-min` | 15-min | Between `yoloWindowStartSecondsLeft` and `yoloWindowEndSecondsLeft` before close (default 80s → 15s), if BTC is still within `yoloPriceRange` of the baseline and one side pays more than `yoloMultiplier`x, buy that side. Uses the live WebSocket order book.                                                                        |
+| `ApplyStrat2`               | `one-hour`    | Hourly | At the start of each hour, buys YES on the lowest strike priced at `targetPrice` (1¢) and NO on the highest strike priced at `targetPrice`, splitting `maxSpendPerHour` evenly between them, and holds both to settlement. |
 | `ApplyStrat3` (early scalp) | `fifteen-min` | 15-min | In the first minutes of a market, buys whichever side drops to `buyThreshold` or below, then takes profit with a target that shrinks every minute, and force-sells before close. Uses the live WebSocket order book. |
 
-`ApplyStrat` and `ApplyStrat2` act on the BTC price posted to `POST /api/btc-price`, so something must be sending prices there. `ApplyStrat3` only needs Kalshi.
+`ApplyStrat` acts on the BTC price posted to `POST /api/btc-price`, so something must be sending prices there. `ApplyStrat2` and `ApplyStrat3` only need Kalshi.
 
 ## Setup
 
@@ -97,7 +97,7 @@ Settings live in `src/main/resources/application-<profile>.properties`. Prices a
 | `strat3.minTakeProfit`                                                    | Required profit never goes below this                                                |
 | `strat3.forceExitMinutesLeft`                                             | At this many minutes to close, sell everything into the current bids, profit or loss |
 | `strat3.dollarsToSpend`                                                   | Dollars per entry (`contracts = floor(dollarsToSpend / ask)`)                        |
-| `strat3.marketRefreshMs`                                                  | How often to check for the next market                                               |
+| `fifteenMin.marketRefreshMs`                                              | How often to check for the next market (shared)                              |
 
 Example with `takeProfit=0.10`, `takeProfitDecayPerMinute=0.01`, `minTakeProfit=0.01`, bought at 0.30: sell at ≥0.40 right away, ≥0.37 after 3 minutes, ≥0.31 after 9+ minutes, and force-sell at `forceExitMinutesLeft`.
 
@@ -106,8 +106,8 @@ Example with `takeProfit=0.10`, `takeProfitDecayPerMinute=0.01`, `minTakeProfit=
 | Property                                                     | Meaning                                                               |
 | ------------------------------------------------------------ | --------------------------------------------------------------------- |
 | `strat1.enabled`                                             | Turn the strategy on/off (default `true`)                             |
-| `schedule.cron.on-the-quarter`                               | When to load the new market and baseline price (`:01, :16, :31, :46`) |
-| `schedule.cron.window-first` / `schedule.cron.window-second` | When the yolo check runs, in the last ~2 minutes of each market       |
+| `strat.yoloWindowStartSecondsLeft`                          | Start buying once this many seconds remain until close (`80`)         |
+| `strat.yoloWindowEndSecondsLeft`                            | Stop buying once fewer than this many seconds remain (`15`)           |
 | `strat.yoloPriceRange`                                       | Only buy if BTC is within this many dollars of the baseline           |
 | `strat.yoloMultiplier`                                       | Only buy if the payout multiplier is above this                       |
 | `strat.yoloPriceToSpend`                                     | Dollars per yolo buy                                                  |
@@ -115,12 +115,12 @@ Example with `takeProfit=0.10`, `takeProfitDecayPerMinute=0.01`, `minTakeProfit=
 
 ### ApplyStrat2 — `application-one-hour.properties`
 
-| Property                                                     | Meaning                                                  |
-| ------------------------------------------------------------ | -------------------------------------------------------- |
-| `strat.hourly.priceRange`                                    | Only trade strikes within this many dollars of the price |
-| `strat.hourly.minEdge`                                       | Minimum model-probability minus ask to buy               |
-| `strat.hourly.priceToSpend`                                  | Dollars per buy                                          |
-| `strat.hourly.volWindowSeconds` / `strat.hourly.volMinTicks` | Volatility window and minimum samples                    |
+| Property                         | Meaning                                                                                      |
+| -------------------------------- | -------------------------------------------------------------------------------------------- |
+| `strat.hourly.targetPrice`       | Buy the first YES (lowest strike) and first NO (highest strike) whose ask is at or below this |
+| `strat.hourly.maxSpendPerHour`   | Maximum dollars per hour, split evenly between YES and NO (`contracts per side = maxSpendPerHour / 2 / targetPrice`) |
+| `strat.hourly.entryWindowMinutes`| Only buy within this many minutes after the hour opens                                       |
+| `strat.hourly.scanMs`            | How often to check the hourly markets                                                        |
 
 ## Project layout
 
@@ -130,11 +130,11 @@ src/main/java/com/
 │   ├── ApplyStrat, ApplyStrat2, ApplyStrat3   strategies
 │   ├── KalshiService                          Kalshi REST client (events, markets, orders)
 │   ├── KalshiOrderBookStream                  live order books over Kalshi's WebSocket
+│   ├── FifteenMinMarketTracker                tracks the open 15-min market + its order-book subscription
 │   ├── OrderExecutor                          places orders ("buy 10 NO @ 0.30" → Kalshi V2 format)
-│   ├── FetchCrypto                            BTC price from Coinbase/Kraken/Bitstamp/CMC
-│   └── GbmProbabilityModel, VolatilityEstimator
+│   └── FetchCrypto                            BTC price from Coinbase/Kraken/Bitstamp/CMC
 ├── util/      KalshiSigner (RSA-PSS request signing), PriceUtils
-├── config/    WebClient + volatility beans
+├── config/    WebClient beans
 ├── controller/BtcPriceController             POST /api/btc-price
 └── model/     API request/response types
 ```
