@@ -36,7 +36,7 @@ services:
   # Kalshi demo (paper money), 15-min strategies. Only starts when asked for:
   #   docker compose --profile demo up -d --build bit15-demo
   bit15-demo:
-    profiles: ["demo"]
+    profiles: ["demo-15min"]
     build:
       context: .
       dockerfile: Dockerfile
@@ -73,7 +73,7 @@ services:
   #   docker compose --profile demo up -d --build bit15-demo-yolo
   # ApplyStrat3 is switched off here so it doesn't double-trade alongside bit15-demo.
   bit15-demo-yolo:
-    profiles: ["demo-15"]
+    profiles: ["demo-15min"]
     build:
       context: .
       dockerfile: Dockerfile
