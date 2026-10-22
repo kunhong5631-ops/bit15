@@ -49,6 +49,8 @@ public class ApplyStrat implements PriceUpdatable {
     private long yoloWindowStartSecondsLeft;
     @Value("${strat.yoloWindowEndSecondsLeft}")
     private long yoloWindowEndSecondsLeft;
+    @Value("${strat.maxPriceAgeSeconds}")
+    private long maxPriceAgeSeconds;
     @Value("${strat.buyPercentDiff}")
     private double buyPercentDiff;
     @Value("${strat.yoloPriceRange}")
@@ -86,6 +88,9 @@ public class ApplyStrat implements PriceUpdatable {
     private volatile Double brtPrice;
     private volatile boolean bought = false;
     private volatile boolean priceReceived = false;
+    /** When the last BTC price arrived; prices older than maxPriceAgeSeconds aren't traded on. */
+    private volatile long lastPriceMillis;
+    private boolean warnedStalePrice;
     private volatile boolean bitcoinPriceFetchedFromOtherSource = false;
     private volatile Double medianBitCoinPriceFromOtherSource;
     private OpenPosition currentPosition;
@@ -147,6 +152,16 @@ public class ApplyStrat implements PriceUpdatable {
         if (!priceReceived || baselinePrice == null || book == null) {
             return;
         }
+        long priceAgeMs = System.currentTimeMillis() - lastPriceMillis;
+        if (priceAgeMs > maxPriceAgeSeconds * 1000) {
+            // the feed died (scraper and exchange fallback both quiet) — don't trade on an old price
+            if (!warnedStalePrice) {
+                warnedStalePrice = true;
+                log.warn("Yolo paused — last BTC price ${} is {}s old (max {}s)", brtPrice, priceAgeMs / 1000, maxPriceAgeSeconds);
+            }
+            return;
+        }
+        warnedStalePrice = false;
         // if already bought, safeguard would handle the exit
         if (this.bought) {
 //            safeGuard(book);
@@ -264,8 +279,9 @@ public class ApplyStrat implements PriceUpdatable {
     // update Latest Price
     public void updateBrtiPrice(Double price) {
         this.brtPrice = price;
+        this.lastPriceMillis = System.currentTimeMillis();
         this.priceReceived = true;
-        log.debug("BRTI price updated: ${}", price); // ~1/s from BtcPriceStream
+        log.debug("BRTI price updated: ${}", price); // ~1/s via BtcPriceHub (BRTI scraper, else exchange median)
     }
 
 }

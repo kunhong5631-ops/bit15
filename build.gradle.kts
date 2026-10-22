@@ -29,6 +29,7 @@ dependencies {
     // ─── Spring ───────────────────────────────────────────────────────────────
     implementation("org.springframework.boot:spring-boot-starter-web")
     implementation("org.springframework.boot:spring-boot-starter-webflux")
+    implementation("org.springframework.boot:spring-boot-starter-websocket")       // /ws/btc-price server endpoint
     implementation("org.springframework.boot:spring-boot-starter-validation")
     //─── Math Lib ───────────────────────────────────────────────────────────────
     implementation("org.apache.commons:commons-math3:3.6.1")

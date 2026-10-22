@@ -28,13 +28,14 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 
 /**
- * Live BTC/USD price from public exchange WebSockets (Coinbase, Kraken, Bitstamp), replacing
- * the need for something to POST prices to /api/btc-price.
+ * Live BTC/USD price from public exchange WebSockets (Coinbase, Kraken, Bitstamp), used as a
+ * fallback when the local BRTI scraper (ws /ws/btc-price) is not sending.
  *
  * Kalshi settles on CF Benchmarks' BRTI, which is built from these exchanges among others;
  * the median of their latest trades is a close, free proxy — not BRTI itself.
- * Every publishIntervalMs, the median of prices no older than maxAgeSeconds is pushed to every
- * PriceUpdatable strategy (only when it changed). Feeds reconnect on their own.
+ * Every publishIntervalMs, the median of prices no older than maxAgeSeconds is handed to
+ * BtcPriceHub every time (so a price is always fresh when it takes over), which forwards it to strategies only while no BRTI tick
+ * has arrived from the local scraper — i.e. this is the fallback. Feeds reconnect on their own.
  * Does nothing if no active strategy needs a BTC price.
  */
 @Slf4j
@@ -48,6 +49,7 @@ public class BtcPriceStream {
 
     private final ObjectProvider<PriceUpdatable> consumers;
     private final ObjectMapper objectMapper;
+    private final BtcPriceHub priceHub;
     private final ReactorNettyWebSocketClient client = new ReactorNettyWebSocketClient();
     private final Map<String, Quote> latest = new ConcurrentHashMap<>();
     private final Disposable.Composite subscriptions = Disposables.composite();
@@ -63,12 +65,12 @@ public class BtcPriceStream {
     @Value("${api.bitstampWsUrl}")
     private String bitstampWsUrl;
 
-    private volatile Double lastPublished;
     private volatile boolean warnedNoFreshPrice;
 
-    public BtcPriceStream(ObjectProvider<PriceUpdatable> consumers, ObjectMapper objectMapper) {
+    public BtcPriceStream(ObjectProvider<PriceUpdatable> consumers, ObjectMapper objectMapper, BtcPriceHub priceHub) {
         this.consumers = consumers;
         this.objectMapper = objectMapper;
+        this.priceHub = priceHub;
     }
 
     @EventListener(ApplicationReadyEvent.class)
@@ -159,12 +161,8 @@ public class BtcPriceStream {
             return;
         }
         warnedNoFreshPrice = false;
-        if (price.equals(lastPublished)) {
-            return;
-        }
-        lastPublished = price;
         log.debug("BTC price stream — {} from {}", price, latest);
-        consumers.forEach(c -> c.updateBrtiPrice(price));
+        priceHub.onExchangeMedian(price); // only reaches strategies while BRTI is quiet
     }
 
     // ─── Parsers (formats checked against the live feeds) ─────────────────────

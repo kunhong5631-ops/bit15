@@ -45,7 +45,7 @@ class BtcPriceStreamTest {
 
     @Test
     void currentPriceIsMedianOfFreshQuotesOnly() {
-        BtcPriceStream stream = new BtcPriceStream(null, mapper);
+        BtcPriceStream stream = new BtcPriceStream(null, mapper, null);
         ReflectionTestUtils.setField(stream, "maxAgeSeconds", 30L);
         long now = 1_000_000L;
         assertNull(stream.currentPrice(now));

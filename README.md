@@ -10,7 +10,7 @@ A Spring Boot bot that trades Kalshi's Bitcoin prediction markets: the **15-minu
 | `ApplyStrat2`               | `one-hour`    | Hourly | At the start of each hour, buys YES on the lowest strike priced at `targetPrice` (1¢) and NO on the highest strike priced at `targetPrice`, splitting `maxSpendPerHour` evenly between them, and holds both to settlement. |
 | `ApplyStrat3` (early scalp) | `fifteen-min` | 15-min | In the first minutes of a market, buys whichever side drops to `buyThreshold` or below, then takes profit with a target that shrinks every minute, and force-sells before close. Uses the live WebSocket order book. |
 
-`ApplyStrat` gets the BTC price from `BtcPriceStream`: the median of live trades on Coinbase, Kraken and Bitstamp WebSockets (a free proxy for the CF Benchmarks BRTI that Kalshi settles on). `POST /api/btc-price` still works as a manual override. `ApplyStrat2` and `ApplyStrat3` only need Kalshi.
+`ApplyStrat` gets the BTC price through `BtcPriceHub`: BRTI ticks pushed by the local scraper to `ws://host:port/ws/btc-price` (or `POST /api/btc-price`) are primary; if none arrive for `btcPrice.brtiFreshSeconds`, it falls back to the median of live Coinbase, Kraken and Bitstamp trades. `ApplyStrat2` and `ApplyStrat3` only need Kalshi.
 
 ## Setup
 

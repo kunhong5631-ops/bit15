@@ -1,5 +1,6 @@
 services:
   bit15-15min:
+    profiles: ["prod"]
     build:
       context: .
       dockerfile: Dockerfile
@@ -16,6 +17,7 @@ services:
     restart: unless-stopped
 
   bit15-1hour:
+    profiles: ["prod"]
     build:
       context: .
       dockerfile: Dockerfile
@@ -87,3 +89,20 @@ services:
       CMC_API_KEY: ${CMC_API_KEY}
     volumes:
       - ${KAL_CREDENTIALS_DIR}:/app/keys:ro
+
+  brti-scraper:
+    profiles: ["scraper"]
+    build:
+      context: C:/Users/kunho/ScrapKalshi/brti-scraper
+    container_name: brti-scraper
+    init: true
+    stop_grace_period: 15s
+    environment:
+      TZ: America/New_York
+      SPRING_WS_ENDPOINTS: "ws://bit15-15min:8080/ws/btc-price,ws://bit15-demo-yolo:8080/ws/btc-price"
+    restart: unless-stopped
+
+# docker compose --profile demo --profile scraper up -d --build   # demo + scraper only
+# docker compose --profile prod up -d --build                     # production
+# docker compose logs -f brti-scraper bit15-demo-yolo bit15-demo
+# docker compose --profile demo --profile scraper --profile prod logs -f
