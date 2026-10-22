@@ -106,3 +106,4 @@ services:
 # docker compose --profile prod up -d --build                     # production
 # docker compose logs -f brti-scraper bit15-demo-yolo bit15-demo
 # docker compose --profile demo --profile scraper --profile prod logs -f
+# docker compose --profile demo --profile scraper down -v
