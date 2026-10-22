@@ -54,7 +54,7 @@ services:
   # Kalshi demo (paper money), hourly strategy (ApplyStrat2). Only starts when asked for:
   #   docker compose --profile demo up -d --build bit15-demo-1hour
   bit15-demo-1hour:
-    profiles: ["demo"]
+    profiles: ["demo-1hour"]
     build:
       context: .
       dockerfile: Dockerfile
@@ -73,7 +73,7 @@ services:
   #   docker compose --profile demo up -d --build bit15-demo-yolo
   # ApplyStrat3 is switched off here so it doesn't double-trade alongside bit15-demo.
   bit15-demo-yolo:
-    profiles: ["demo"]
+    profiles: ["demo-15"]
     build:
       context: .
       dockerfile: Dockerfile
@@ -93,7 +93,7 @@ services:
   brti-scraper:
     profiles: ["scraper"]
     build:
-      context: C:/Users/kunho/ScrapKalshi/brti-scraper
+      context: C:/Users/kunho/Scraper/brti-scraper
     container_name: brti-scraper
     init: true
     stop_grace_period: 15s
