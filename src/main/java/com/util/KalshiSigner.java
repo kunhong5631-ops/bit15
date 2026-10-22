@@ -7,7 +7,6 @@ import org.bouncycastle.openssl.jcajce.JcaPEMKeyConverter;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import com.model.kalshi.KalshiAuthHeader;
-
 import jakarta.annotation.PostConstruct;
 import java.io.FileReader;
 import java.security.PrivateKey;

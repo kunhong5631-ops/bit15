@@ -7,6 +7,4 @@ pluginManagement {
         kotlin("jvm") version "2.2.20"
     }
 }
-rootProject.name = "demo"
-
-include("src:test:resources")
+rootProject.name = "bit15"
