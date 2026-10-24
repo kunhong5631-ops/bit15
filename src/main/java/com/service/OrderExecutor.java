@@ -76,6 +76,17 @@ public class OrderExecutor {
         return kalshiService.createOrder(toV2Order(ticker, side, action, count, priceDollars, timeInForce));
     }
 
+    /**
+     * Resting maker-only order: post_only, good-till-canceled. Kalshi rejects it instead of letting
+     * it cross the spread, so it never pays the taker fee. Cancel with KalshiService.cancelOrder.
+     */
+    public CreateOrderV2Response submitMaker(String ticker, String side, String action, int count,
+                                             BigDecimal priceDollars) {
+        CreateOrderV2Request req = toV2Order(ticker, side, action, count, priceDollars, GOOD_TILL_CANCELED);
+        req.setPostOnly(true);
+        return kalshiService.createOrder(req);
+    }
+
     /** V2 orders are expressed on the YES leg: buying NO at p == asking YES at 1 - p. */
     private CreateOrderV2Request toV2Order(String ticker, String side, String action, int count,
                                            BigDecimal priceDollars, String timeInForce) {

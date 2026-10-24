@@ -1,3 +1,8 @@
+# docker compose --profile demo --profile scraper up -d --build   # demo + scraper only
+# docker compose --profile prod up -d --build                     # production
+# docker compose logs -f brti-scraper bit15-demo-yolo bit15-demo
+# docker compose --profile demo --profile scraper --profile prod logs -f
+# docker compose --profile demo --profile scraper down -v
 services:
   bit15-15min:
     profiles: ["prod"]
@@ -102,8 +107,48 @@ services:
       SPRING_WS_ENDPOINTS: "ws://bit15-15min:8080/ws/btc-price,ws://bit15-demo-yolo:8080/ws/btc-price"
     restart: unless-stopped
 
-# docker compose --profile demo --profile scraper up -d --build   # demo + scraper only
-# docker compose --profile prod up -d --build                     # production
-# docker compose logs -f brti-scraper bit15-demo-yolo bit15-demo
-# docker compose --profile demo --profile scraper --profile prod logs -f
-# docker compose --profile demo --profile scraper down -v
+  # Kalshi demo (paper money), final-minute TWAP strategy (ApplyStrat4) only. Only starts when asked for:
+  #   docker compose --profile demo up -d --build bit15-demo-twap
+  # Dry run by default (logs what it would buy + each market's result); set STRAT4_DRYRUN "false" to place demo orders.
+  bit15-demo-twap:
+    profiles: ["demo"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: bit15-demo-twap
+    ports:
+      - "8086:8080"
+    environment:
+      SPRING_PROFILES_ACTIVE: fifteen-min,demo
+      STRAT1_ENABLED: "false"
+      STRAT3_ENABLED: "false"
+      STRAT4_ENABLED: "true"
+      STRAT4_DRYRUN: "true"
+      KAL_DEMO_API_KEY: ${KAL_DEMO_API_KEY}
+      KAL_DEMO_PRIVATE_KEY_PATH1: /app/keys/kalshi-demo-private-key.pem
+      CMC_API_KEY: ${CMC_API_KEY}
+    volumes:
+      - ${KAL_CREDENTIALS_DIR}:/app/keys:ro
+
+  # Kalshi demo (paper money), panic-fade strategy (ApplyStrat5) only. Only starts when asked for:
+  #   docker compose --profile demo up -d --build bit15-demo-fade
+  # Dry run by default; set STRAT5_DRYRUN "false" to place demo orders.
+  bit15-demo-fade:
+    profiles: ["demo"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: bit15-demo-fade
+    ports:
+      - "8087:8080"
+    environment:
+      SPRING_PROFILES_ACTIVE: fifteen-min,demo
+      STRAT1_ENABLED: "false"
+      STRAT3_ENABLED: "false"
+      STRAT5_ENABLED: "true"
+      STRAT5_DRYRUN: "true"
+      KAL_DEMO_API_KEY: ${KAL_DEMO_API_KEY}
+      KAL_DEMO_PRIVATE_KEY_PATH1: /app/keys/kalshi-demo-private-key.pem
+      CMC_API_KEY: ${CMC_API_KEY}
+    volumes:
+      - ${KAL_CREDENTIALS_DIR}:/app/keys:ro

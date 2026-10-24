@@ -1,5 +1,6 @@
 package com.service;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.model.kalshi.*;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
@@ -79,13 +80,33 @@ public class KalshiService {
                 .block();
     }
 
+    /** Current state of an order: status resting|canceled|executed, fill_count_fp, remaining_count_fp. */
     public Order getEventOrder(String orderId) {
         return kalshiWebClient.get()
-                .uri("/portfolio/orders/{orderId}", orderId)
+                .uri("/trade-api/v2/portfolio/orders/{orderId}", orderId)
                 .retrieve()
                 .bodyToMono(GetOrderResponse.class)
                 .map(GetOrderResponse::getOrder)
                 .block();
+    }
+
+    /**
+     * Cancels a resting order (V2, auto-routed to the market's shard by ticker).
+     * Returns the number of contracts that were still resting and got canceled.
+     */
+    public double cancelOrder(String orderId, String marketTicker) {
+        JsonNode response = kalshiWebClient.delete()
+                .uri(uriBuilder -> uriBuilder
+                        .path("/trade-api/v2/portfolio/events/orders/{orderId}")
+                        .queryParam("market_ticker", marketTicker)
+                        .build(orderId))
+                .retrieve()
+                .onStatus(HttpStatusCode::is4xxClientError,
+                        res -> res.bodyToMono(String.class)
+                                .map(body -> new RuntimeException("Cancel failed 4xx: " + body)))
+                .bodyToMono(JsonNode.class)
+                .block();
+        return response == null ? 0 : response.path("reduced_by").asDouble();
     }
 
     public CreateOrderV2Response createOrder(CreateOrderV2Request orderRequest) {
