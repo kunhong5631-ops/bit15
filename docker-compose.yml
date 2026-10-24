@@ -1,8 +1,9 @@
 # docker compose --profile demo --profile scraper up -d --build   # demo + scraper only
 # docker compose --profile prod up -d --build                     # production
-# docker compose logs -f brti-scraper bit15-demo-yolo bit15-demo
+# docker compose logs --tail 20 -f brti-scraper bit15-demo-twap bit15-demo-fade bit15-demo-yolo bit15-demo
 # docker compose --profile demo --profile scraper --profile prod logs -f
 # docker compose --profile demo --profile scraper down -v
+# docker compose rm -sf bit15-demo-yolo
 services:
   bit15-15min:
     profiles: ["prod"]
@@ -123,7 +124,7 @@ services:
       STRAT1_ENABLED: "false"
       STRAT3_ENABLED: "false"
       STRAT4_ENABLED: "true"
-      STRAT4_DRYRUN: "true"
+      STRAT4_DRYRUN: "false"
       KAL_DEMO_API_KEY: ${KAL_DEMO_API_KEY}
       KAL_DEMO_PRIVATE_KEY_PATH1: /app/keys/kalshi-demo-private-key.pem
       CMC_API_KEY: ${CMC_API_KEY}
@@ -146,7 +147,7 @@ services:
       STRAT1_ENABLED: "false"
       STRAT3_ENABLED: "false"
       STRAT5_ENABLED: "true"
-      STRAT5_DRYRUN: "true"
+      STRAT5_DRYRUN: "false"
       KAL_DEMO_API_KEY: ${KAL_DEMO_API_KEY}
       KAL_DEMO_PRIVATE_KEY_PATH1: /app/keys/kalshi-demo-private-key.pem
       CMC_API_KEY: ${CMC_API_KEY}
