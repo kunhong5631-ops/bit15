@@ -46,7 +46,7 @@ public class FifteenMinMarketTracker {
         try {
             markets = kalshiService.getEventMarkets(eventTicker);
         } catch (Exception e) {
-            log.warn("Market tracker — failed to load {}: {}", eventTicker, e.getMessage());
+            log.warn("Market tracker — failed to load {}: {}", eventTicker, e.toString()); // toString: a ReadTimeoutException has a null message
             return;
         }
         if (markets.isEmpty()) {

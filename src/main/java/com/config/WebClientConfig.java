@@ -114,7 +114,7 @@ public class WebClientConfig {
 
                 var auth = kalshiSigner.generateAuthHeader(apiKeyId, method, path);
 //                log.info("Signature : " + auth.getSignature());
-                log.info("Timestamp : " + auth.getTimestamp());
+                log.debug("Timestamp : " + auth.getTimestamp());
 
                 ClientRequest signed = ClientRequest.from(request)
                     .header("KALSHI-ACCESS-KEY",       auth.getAccessKey())

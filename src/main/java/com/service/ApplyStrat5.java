@@ -12,6 +12,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Service;
+import org.springframework.web.reactive.function.client.WebClientResponseException;
 import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 import reactor.core.scheduler.Scheduler;
@@ -97,6 +98,8 @@ public class ApplyStrat5 {
         final String side;
         final double entryPrice;
         final long openedAtMillis;
+        /** When the maker exit was placed; Kalshi can take a moment before a new order is readable. */
+        long exitPlacedMillis;
         final double target;
         int remaining;
         /** Resting maker exit (live only), or null, and how many of its fills are already booked. */
@@ -266,6 +269,8 @@ public class ApplyStrat5 {
             CreateOrderV2Response exit = orderExecutor.submitMaker(position.ticker, position.side, "sell",
                     position.remaining, BigDecimal.valueOf(position.target));
             position.exitOrderId = exit == null ? null : exit.getOrderId();
+            position.exitPlacedMillis = System.currentTimeMillis();
+            position.lastPollMillis = position.exitPlacedMillis; // first status check a second later
             log.info("Strat5 — maker exit resting: sell {} x{} @ {} | order {}", position.side.toUpperCase(),
                     position.remaining, position.target, position.exitOrderId);
         } catch (Exception e) {
@@ -345,8 +350,17 @@ public class ApplyStrat5 {
         Order order;
         try {
             order = kalshiService.getEventOrder(position.exitOrderId);
+        } catch (WebClientResponseException.NotFound e) {
+            // A just-placed order can 404 for a moment before Kalshi's read side sees it
+            boolean justPlaced = System.currentTimeMillis() - position.exitPlacedMillis < 10_000;
+            if (justPlaced) {
+                log.debug("Strat5 — maker exit {} not readable yet", position.exitOrderId);
+            } else {
+                log.warn("Strat5 — maker exit {} still not found 10s after placing it", position.exitOrderId);
+            }
+            return;
         } catch (Exception e) {
-            log.warn("Strat5 — could not read maker exit {}: {}", position.exitOrderId, e.getMessage());
+            log.warn("Strat5 — could not read maker exit {}: {}", position.exitOrderId, e.toString());
             return;
         }
         if (order == null) {

@@ -101,6 +101,8 @@ class ApplyStrat5Test {
         verify(orderExecutor).submitMaker(TICKER, "no", "sell", 12, BigDecimal.valueOf(0.41)); // 0.31 + 0.10
 
         when(kalshiService.getEventOrder("exit-1")).thenReturn(order("executed", 12, 0));
+        // first status check waits a second after placing the exit; pretend that second has passed
+        ReflectionTestUtils.setField(ReflectionTestUtils.getField(strat, "position"), "lastPollMillis", 0L);
         strat.evaluate();
         assertNull(ReflectionTestUtils.getField(strat, "position"), "trade should be closed by the maker fill");
         verify(kalshiService, never()).cancelOrder(any(), any());
