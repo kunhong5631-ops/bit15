@@ -196,9 +196,9 @@ public class ApplyStrat implements PriceUpdatable {
         double noPayoutRatio = payoutRatio(noAsk);
         double priceDelta = Math.abs(price - baselinePrice);
         // Evaluated on every book change, so the routine checks are DEBUG
-        log.debug("Yolo — delta: {} | yes ask: {} - yes: {}x | no ask: {} - no: {}x", priceDelta, yesAsk, yesPayoutRatio, noAsk, noPayoutRatio);
+        log.info("Yolo — delta: {} | yes ask: {} - yes: {}x | no ask: {} - no: {}x", priceDelta, yesAsk, yesPayoutRatio, noAsk, noPayoutRatio);
         if (priceDelta > yoloPriceRange) {
-            log.debug("Yolo skipped — price delta {} exceeds range {}", priceDelta, yoloPriceRange);
+            log.info("Yolo skipped — price delta {} exceeds range {}", priceDelta, yoloPriceRange);
             return;
         }
         if (yesPayoutRatio > yoloMultiplier) {
