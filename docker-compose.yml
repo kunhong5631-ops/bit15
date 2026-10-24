@@ -3,6 +3,7 @@
 # docker compose logs -f brti-scraper bit15-demo-yolo bit15-demo
 # docker compose --profile demo --profile scraper --profile prod logs -f
 # docker compose --profile demo --profile scraper down -v
+# docker compose rm -sf bit15-demo-yolo
 services:
   brti-scraper:
     profiles: ["scraper"]
