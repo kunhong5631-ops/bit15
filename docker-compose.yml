@@ -5,16 +5,19 @@
 # docker compose --profile demo --profile scraper down -v
 # docker compose rm -sf bit15-demo-yolo
 services:
-  brti-scraper:
-    profiles: ["scraper"]
+  # PROD scraper: feeds only the real-money containers. Starts with any prod profile.
+  #   docker compose --profile prod-twap up -d --build     (scraper comes along automatically)
+  brti-scraper-prod:
+    profiles: ["scraper-prod", "prod", "prod-twap", "prod-fade"]
     build:
       context: C:/Users/kunho/Scraper/brti-scraper
-    container_name: brti-scraper
+    container_name: brti-scraper-prod
     init: true
     stop_grace_period: 15s
     environment:
       TZ: America/New_York
-      SPRING_WS_ENDPOINTS: "ws://bit15-15min:8080/ws/btc-price,ws://bit15-demo-yolo:8080/ws/btc-price"
+      # SPRING_WS_ENDPOINTS: "ws://bit15-15min:8080/ws/btc-price,ws://bit15-twap:8080/ws/btc-price,ws://bit15-fade:8080/ws/btc-price"
+      SPRING_WS_ENDPOINTS: "ws://bit15-twap:8080/ws/btc-price,ws://bit15-fade:8080/ws/btc-price"
     restart: unless-stopped
   bit15-15min:
     profiles: ["prod"]
@@ -48,6 +51,66 @@ services:
       CMC_API_KEY: ${CMC_API_KEY}
     volumes:
       - ${KAL_CREDENTIALS_DIR}:/app/keys:ro
+    restart: unless-stopped
+
+  # Strat4 PRODUCTION (real money), final-minute TWAP (ApplyStrat4) only. Opt-in profile:
+  #   docker compose --profile prod-twap --profile scraper up -d --build bit15-twap
+  # Dry run unless STRAT4_PROD_DRYRUN=false is set in .env or the shell.
+  bit15-twap:
+    profiles: ["prod-twap"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: bit15-twap
+    ports:
+      - "8088:8080"
+    environment:
+      SPRING_PROFILES_ACTIVE: fifteen-min
+      STRAT1_ENABLED: "false"
+      STRAT3_ENABLED: "false"
+      STRAT4_ENABLED: "true"
+      STRAT4_DRYRUN: ${STRAT4_PROD_DRYRUN:-true}
+      KAL_API_KEY: ${KAL_API_KEY}
+      KAL_PRIVATE_KEY_PATH: /app/keys/kalshi-private-key.pem
+      CMC_API_KEY: ${CMC_API_KEY}
+    volumes:
+      - ${KAL_CREDENTIALS_DIR}:/app/keys:ro
+    restart: unless-stopped
+
+  # Strat5 PRODUCTION (real money), panic-fade (ApplyStrat5) only. Opt-in profile:
+  #   docker compose --profile prod-fade --profile scraper up -d --build bit15-fade
+  # Dry run unless STRAT5_PROD_DRYRUN=false is set in .env or the shell.
+  bit15-fade:
+    profiles: ["prod-fade"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: bit15-fade
+    ports:
+      - "8089:8080"
+    environment:
+      SPRING_PROFILES_ACTIVE: fifteen-min
+      STRAT1_ENABLED: "false"
+      STRAT3_ENABLED: "false"
+      STRAT5_ENABLED: "true"
+      STRAT5_DRYRUN: ${STRAT5_PROD_DRYRUN:-true}
+      KAL_API_KEY: ${KAL_API_KEY}
+      KAL_PRIVATE_KEY_PATH: /app/keys/kalshi-private-key.pem
+      CMC_API_KEY: ${CMC_API_KEY}
+    volumes:
+      - ${KAL_CREDENTIALS_DIR}:/app/keys:ro
+    restart: unless-stopped
+
+  brti-scraper:
+    profiles: ["scraper-test"]
+    build:
+      context: C:/Users/kunho/Scraper/brti-scraper
+    container_name: brti-scraper
+    init: true
+    stop_grace_period: 15s
+    environment:
+      TZ: America/New_York
+      SPRING_WS_ENDPOINTS: "ws://bit15-demo-yolo:8080/ws/btc-price,ws://bit15-demo-twap:8080/ws/btc-price,ws://bit15-demo-fade:8080/ws/btc-price"
     restart: unless-stopped
 
   # Strat1 Kalshi demo (paper money), yolo strategy (ApplyStrat) only. Only starts when asked for:
