@@ -51,6 +51,7 @@ public class ApplyStrat3 {
     private final FifteenMinMarketTracker marketTracker;
     private final OrderExecutor orderExecutor;
     private final KalshiOrderBookStream bookStream;
+    private final TradeLedger ledger;
     // ─── Config ───────────────────────────────────────────────────────────────
     @Value("${strat3.entryWindowStartMinutesLeft}")
     private double entryWindowStartMinutesLeft;
@@ -176,6 +177,8 @@ public class ApplyStrat3 {
         if (position != null) {
             log.info("Strat3 — {} x{} {} never hit its target, held to settlement",
                     position.ticker, position.remaining, position.side);
+            ledger.holdToSettlement("Strat3", position.ticker, position.side, position.remaining,
+                    position.entryPrice, currentMarket.getClose_time());
             position = null;
         }
         currentMarket = market;
@@ -271,6 +274,7 @@ public class ApplyStrat3 {
             position = new Position(ticker, side, minutesLeft, target);
         }
         position.addFill(filled, fillPrice);
+        ledger.buy("Strat3", ticker, side, filled, fillPrice, TradeLedger.fee(response, filled), "");
         log.info("Strat3 — BOUGHT {} {} | +{} @ {} | holding {}/{} @ avg {} | orderId {} | target +{} (-{}/min, floor +{}), force exit at {} min left",
                 side, ticker, filled, fillPrice, position.bought, position.targetContracts, position.entryPrice,
                 response.getOrderId(), requiredProfit(minutesLeft), takeProfitDecayPerMinute, minTakeProfit,
@@ -344,9 +348,12 @@ public class ApplyStrat3 {
         }
         position.unfilledAtBid = null;
         position.remaining -= filled;
+        BigDecimal sellPrice = OrderExecutor.fillPrice(position.side, sell);
         log.info("Strat3 — SOLD {} {} x{} | avg price {} (entry {}) | {} left",
-                position.side, position.ticker, filled,
-                OrderExecutor.fillPrice(position.side, sell), position.entryPrice, position.remaining);
+                position.side, position.ticker, filled, sellPrice, position.entryPrice, position.remaining);
+        ledger.sell("Strat3", position.ticker, position.side, filled, sellPrice == null ? limit : sellPrice,
+                position.entryPrice, TradeLedger.fee(sell, filled),
+                minutesLeft <= forceExitMinutesLeft ? "force exit" : "take profit");
         if (position.remaining <= 0) {
             position = null;
         }

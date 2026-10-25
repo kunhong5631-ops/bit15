@@ -57,7 +57,7 @@ class ApplyStrat5Test {
         FifteenMinMarketTracker tracker = mock(FifteenMinMarketTracker.class);
         KalshiOrderBookStream bookStream = mock(KalshiOrderBookStream.class);
         BrtiIndexStream brti = mock(BrtiIndexStream.class);
-        strat = new ApplyStrat5(tracker, bookStream, brti, orderExecutor, kalshiService);
+        strat = new ApplyStrat5(tracker, bookStream, brti, orderExecutor, kalshiService, mock(TradeLedger.class));
 
         Market market = new Market();
         market.setTicker(TICKER);

@@ -1,0 +1,84 @@
+package com.service;
+
+import com.model.kalshi.Market;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.test.util.ReflectionTestUtils;
+
+import java.math.BigDecimal;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.OffsetDateTime;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+/** CSV rows, running totals, settlement booking and rebuilding the totals after a restart. */
+class TradeLedgerTest {
+    private static final String TICKER = "KXBTC15M-25OCT251430-30";
+
+    @TempDir
+    Path dir;
+
+    private static BigDecimal d(String v) {
+        return new BigDecimal(v);
+    }
+
+    private static TradeLedger.Stats stats(TradeLedger ledger, String strategy) {
+        @SuppressWarnings("unchecked")
+        var all = (java.util.Map<String, TradeLedger.Stats>) ReflectionTestUtils.getField(ledger, "allTime");
+        return all.get(strategy);
+    }
+
+    @Test
+    void buyThenSellIsRecordedAndSurvivesRestart() throws Exception {
+        TradeLedger ledger = new TradeLedger(mock(KalshiService.class), dir.toString(), "bot");
+        ledger.buy("Strat3", TICKER, "yes", 10, d("0.30"), d("0.15"), "");
+        ledger.sell("Strat3", TICKER, "yes", 10, d("0.40"), d("0.30"), d("0.17"), "take profit");
+
+        List<String> rows = Files.readAllLines(dir.resolve("bot-trades.csv"));
+        assertEquals(TradeLedger.HEADER, rows.get(0));
+        assertEquals(3, rows.size());
+        assertTrue(rows.get(1).contains(",Strat3," + TICKER + ",yes,buy,10,0.3,-3,0.15,,"));
+        assertTrue(rows.get(2).contains(",yes,sell,10,0.4,4,0.17,1,\"take profit\""));
+
+        TradeLedger.Stats s = stats(ledger, "Strat3");
+        assertEquals(0, d("3").compareTo(s.boughtValue));
+        assertEquals(0, d("4").compareTo(s.soldValue));
+        assertEquals(0, d("1").compareTo(s.pnl));
+        assertEquals(0, d("0.32").compareTo(s.fees));
+        assertEquals(1, s.wins);
+        String statsText = Files.readString(dir.resolve("bot-stats.txt"));
+        assertTrue(statsText.contains("Strat3"), statsText);
+        assertTrue(statsText.contains("net $    +0.68"), statsText);
+
+        TradeLedger reloaded = new TradeLedger(mock(KalshiService.class), dir.toString(), "bot");
+        TradeLedger.Stats r = stats(reloaded, "Strat3");
+        assertEquals(10, r.contractsBought);
+        assertEquals(0, d("1").compareTo(r.pnl));
+        assertEquals(0, d("0.32").compareTo(r.fees));
+    }
+
+    @Test
+    void heldPositionIsBookedOnceTheResultIsPublished() {
+        KalshiService kalshi = mock(KalshiService.class);
+        Market market = new Market();
+        ReflectionTestUtils.setField(market, "ticker", TICKER);
+        when(kalshi.getEventMarkets("KXBTC15M-25OCT251430")).thenReturn(List.of(market));
+        TradeLedger ledger = new TradeLedger(kalshi, dir.toString(), "bot");
+
+        ledger.holdToSettlement("Strat4", TICKER, "no", 2, d("0.90"), OffsetDateTime.now().minusMinutes(5));
+        ledger.checkSettlements(); // no result yet
+        assertNull(stats(ledger, "Strat4"));
+
+        ReflectionTestUtils.setField(market, "result", "no");
+        ledger.checkSettlements();
+        TradeLedger.Stats s = stats(ledger, "Strat4");
+        assertEquals(0, d("2").compareTo(s.settledValue));
+        assertEquals(0, d("0.20").compareTo(s.pnl));
+
+        ledger.checkSettlements(); // booked only once
+        assertEquals(0, d("2").compareTo(stats(ledger, "Strat4").settledValue));
+    }
+}

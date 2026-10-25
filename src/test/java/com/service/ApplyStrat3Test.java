@@ -36,7 +36,8 @@ class ApplyStrat3Test {
     @BeforeEach
     void setUp() {
         orderExecutor = mock(OrderExecutor.class);
-        strat = new ApplyStrat3(mock(FifteenMinMarketTracker.class), orderExecutor, mock(KalshiOrderBookStream.class));
+        strat = new ApplyStrat3(mock(FifteenMinMarketTracker.class), orderExecutor, mock(KalshiOrderBookStream.class),
+                mock(TradeLedger.class));
         ReflectionTestUtils.setField(strat, "entryWindowStartMinutesLeft", 15.0);
         ReflectionTestUtils.setField(strat, "entryWindowEndMinutesLeft", 12.0);
         ReflectionTestUtils.setField(strat, "buyThreshold", d("0.30"));

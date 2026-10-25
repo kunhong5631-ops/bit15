@@ -20,6 +20,7 @@ import reactor.core.scheduler.Schedulers;
 
 import java.math.BigDecimal;
 import java.time.Duration;
+import java.time.OffsetDateTime;
 import java.util.ArrayDeque;
 import java.util.Deque;
 
@@ -49,6 +50,7 @@ public class ApplyStrat5 {
     private final BrtiIndexStream brti;
     private final OrderExecutor orderExecutor;
     private final KalshiService kalshiService;
+    private final TradeLedger ledger;
     // ─── Config ───────────────────────────────────────────────────────────────
     @Value("${strat5.dryRun}")
     private boolean dryRun;
@@ -86,6 +88,7 @@ public class ApplyStrat5 {
     private double dollarsPerTrade;
     // ─── State (guarded by "this") ────────────────────────────────────────────
     private String ticker;
+    private OffsetDateTime closeTime;
     private boolean tradedThisMarket;
     private Position position;
     /** Recent Kalshi mids for spotting a sweep: [timeMs, mid]. */
@@ -234,6 +237,7 @@ public class ApplyStrat5 {
                 limit, ask, String.format("%.3f", fairSide));
         int filled;
         double entry;
+        BigDecimal fee = BigDecimal.ZERO;
         if (dryRun) {
             filled = count;
             entry = ask.doubleValue();
@@ -254,7 +258,9 @@ public class ApplyStrat5 {
             }
             BigDecimal fill = OrderExecutor.fillPrice(side, response);
             entry = fill == null ? limit : fill.doubleValue();
+            fee = TradeLedger.fee(response, filled);
         }
+        ledger.buy(strategyName(), ticker, side, filled, BigDecimal.valueOf(entry), fee, reason);
         double target = Math.min(0.99, Math.round((entry + revertTarget) * 100) / 100.0);
         position = new Position(ticker, side, entry, filled, target);
         log.info("Strat5 — {}BOUGHT {} {} x{} @ {} | exit target {}", dryRun ? "DRY RUN " : "", side.toUpperCase(),
@@ -285,7 +291,7 @@ public class ApplyStrat5 {
         BigDecimal bid = book.bestBid(position.side);
         if (dryRun) {
             if (bid != null && bid.doubleValue() >= position.target) {
-                close(position.target, position.remaining, "reverted, maker exit filled (simulated)");
+                close(position.target, position.remaining, "reverted, maker exit filled (simulated)", BigDecimal.ZERO);
                 return;
             }
         } else if (position.exitOrderId != null) {
@@ -305,6 +311,7 @@ public class ApplyStrat5 {
         if (secondsLeft < 5) {
             log.info("Strat5 — could not exit {} x{} {} before close, held to settlement",
                     position.ticker, position.remaining, position.side);
+            holdToSettlement();
             position = null;
             return;
         }
@@ -313,7 +320,8 @@ public class ApplyStrat5 {
         }
         String why = heldSeconds >= maxHoldSeconds ? "no revert in " + maxHoldSeconds + "s" : secondsLeft + "s to close";
         if (dryRun) {
-            close(bid.doubleValue(), position.remaining, "time stop (" + why + "), sold at bid (simulated)");
+            close(bid.doubleValue(), position.remaining, "time stop (" + why + "), sold at bid (simulated)",
+                    BigDecimal.ZERO);
             return;
         }
         if (position.exitOrderId != null) {
@@ -371,7 +379,7 @@ public class ApplyStrat5 {
         boolean stillResting = "resting".equals(order.getStatus());
         if (newlySold > 0) {
             position.makerSold = filledTotal;
-            close(position.target, newlySold, "reverted, maker exit filled");
+            close(position.target, newlySold, "reverted, maker exit filled", BigDecimal.ZERO);
         }
         if (position != null && !stillResting) {
             position.exitOrderId = null;
@@ -394,11 +402,13 @@ public class ApplyStrat5 {
             return;
         }
         BigDecimal fill = OrderExecutor.fillPrice(position.side, response);
-        close(fill == null ? limit : fill.doubleValue(), filled, why);
+        close(fill == null ? limit : fill.doubleValue(), filled, why, TradeLedger.fee(response, filled));
     }
 
     /** Books `contracts` sold at `price`; finishes the trade when nothing is left. */
-    private void close(double price, int contracts, String why) {
+    private void close(double price, int contracts, String why, BigDecimal fee) {
+        ledger.sell(strategyName(), position.ticker, position.side, contracts, BigDecimal.valueOf(price),
+                BigDecimal.valueOf(position.entryPrice), fee, why);
         double pnl = (price - position.entryPrice) * contracts;
         position.realizedPnl += pnl;
         position.remaining -= contracts;
@@ -412,13 +422,24 @@ public class ApplyStrat5 {
         }
     }
 
+    private void holdToSettlement() {
+        ledger.holdToSettlement(strategyName(), position.ticker, position.side, position.remaining,
+                BigDecimal.valueOf(position.entryPrice), closeTime);
+    }
+
+    private String strategyName() {
+        return dryRun ? "Strat5 (dry run)" : "Strat5";
+    }
+
     private void onNewMarket(Market market) {
         if (position != null) {
             log.info("Strat5 — market rolled with {} x{} {} still held, settles on its own",
                     position.ticker, position.remaining, position.side);
+            holdToSettlement();
             position = null;
         }
         ticker = market.getTicker();
+        closeTime = market.getClose_time();
         tradedThisMarket = false;
         mids.clear();
     }

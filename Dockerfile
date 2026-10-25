@@ -28,6 +28,8 @@ WORKDIR /app
 
 # Run as a non-root user - good practice for anything handling API keys/private keys
 RUN useradd -r -u 1001 -m botuser
+# Log file + trades CSV + stats go here; docker-compose mounts ./logs over it
+RUN mkdir -p /app/logs && chown botuser /app/logs
 USER botuser
 
 # Copy the built jar from the build stage.

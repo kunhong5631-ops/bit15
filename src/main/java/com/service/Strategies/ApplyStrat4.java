@@ -45,6 +45,7 @@ public class ApplyStrat4 {
     private final KalshiOrderBookStream bookStream;
     private final BrtiIndexStream brti;
     private final OrderExecutor orderExecutor;
+    private final TradeLedger ledger;
     // ─── Config ───────────────────────────────────────────────────────────────
     @Value("${strat4.dryRun}")
     private boolean dryRun;
@@ -186,6 +187,7 @@ public class ApplyStrat4 {
             contracts += count;
             spent += count * ask.doubleValue();
             log.info("Strat4 — DRY RUN would buy {} {} x{} @ <= {}", buySide.toUpperCase(), ticker, count, limit);
+            ledger.buy(strategyName(), ticker, buySide, count, ask, BigDecimal.ZERO, String.format("P %.3f", prob));
             return;
         }
         CreateOrderV2Response response;
@@ -212,6 +214,8 @@ public class ApplyStrat4 {
         spent += filled * (fillPrice == null ? limit : fillPrice.doubleValue());
         log.info("Strat4 — BOUGHT {} {} | +{} @ {} | holding {} | spent ${}", buySide.toUpperCase(), ticker,
                 filled, fillPrice, contracts, String.format("%.2f", spent));
+        ledger.buy(strategyName(), ticker, buySide, filled, fillPrice == null ? BigDecimal.valueOf(limit) : fillPrice,
+                TradeLedger.fee(response, filled), String.format("P %.3f", prob));
     }
 
     private boolean recentlyUnfilledAt(BigDecimal ask) {
@@ -238,7 +242,16 @@ public class ApplyStrat4 {
         return market.getClose_time().toInstant().toEpochMilli();
     }
 
+    private String strategyName() {
+        return dryRun ? "Strat4 (dry run)" : "Strat4";
+    }
+
     private void onNewMarket(Market market) {
+        if (side != null && contracts > 0) {
+            // Held to settlement; the ledger books it once Kalshi publishes the official result
+            ledger.holdToSettlement(strategyName(), ticker, side, contracts,
+                    BigDecimal.valueOf(spent / contracts), active.getClose_time());
+        }
         active = market;
         ticker = market.getTicker();
         side = null;
