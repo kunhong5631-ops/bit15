@@ -53,16 +53,18 @@ Every container belongs to a Compose profile, so nothing starts unless you name 
 
 | Compose profile | Starts                                                         | Money |
 | --------------- | -------------------------------------------------------------- | ----- |
-| `prod`          | `bit15-15min` (Strat1 + Strat3), `bit15-1hour` (Strat2)        | Real  |
+| `prod`          | `bit15-15min` (Strat1 + Strat3), `bit15-1hour` (Strat2) + `brti-scraper-prod` | Real  |
 | `prod-strat3`   | `bit15-strat3` (Strat3 only)                                   | Real  |
-| `prod-twap`     | `bit15-twap` (Strat4) + `brti-scraper-prod`                    | Real  |
-| `prod-fade`     | `bit15-fade` (Strat5) + `brti-scraper-prod`                    | Real  |
+| `prod-twap`     | `bit15-twap` (Strat4)                                          | Real  |
+| `prod-fade`     | `bit15-fade` (Strat5)                                          | Real  |
 | `scraper-prod`  | `brti-scraper-prod` on its own                                 | —     |
 | `demo-15min`    | `bit15-demo`, `bit15-demo-yolo`, `bit15-demo-twap`, `bit15-demo-fade` + `brti-scraper` | Paper |
 | `demo-1hour`    | `bit15-demo-1hour`                                             | Paper |
 | `scraper-test`  | `brti-scraper` on its own                                      | —     |
 
 > **Don't run `prod` and `prod-strat3` together:** both run Strat3, so it would double-trade. `bit15-twap` and `bit15-fade` have dry run turned off and place real orders.
+>
+> The BRTI scrapers run a headless Chromium (memory-heavy) and only feed Strat1 (`bit15-15min`, `bit15-demo-yolo`). Strat4/Strat5 read BRTI directly from Kalshi's WebSocket and don't need a scraper.
 
 #### Start
 
@@ -77,7 +79,7 @@ docker compose --profile prod up -d --build
 docker compose --profile prod-strat3 up -d --build
 docker compose --profile prod-twap up -d --build
 docker compose --profile prod-fade up -d --build
-docker compose --profile prod-twap --profile prod-fade up -d --build   # both, sharing one scraper
+docker compose --profile prod-twap --profile prod-fade up -d --build   # both
 ```
 
 #### Logs
@@ -92,7 +94,7 @@ docker logs --tail 200 bit15-fade           # last 200 lines
 #### Redeploy one container
 
 ```bash
-docker compose --profile prod-twap up -d --build bit15-twap   # rebuilds only bit15-twap; the scraper keeps running
+docker compose --profile prod up -d --build bit15-15min      # rebuilds only bit15-15min; the scraper keeps running
 ```
 
 #### Stop

@@ -1,8 +1,8 @@
 # Profiles (combine freely with multiple --profile flags):
-#   prod          bit15-15min (Strat1+Strat3) + bit15-1hour            REAL MONEY
+#   prod          bit15-15min (Strat1+Strat3) + bit15-1hour + brti-scraper-prod   REAL MONEY
 #   prod-strat3   bit15-strat3 (Strat3 only)                           REAL MONEY
-#   prod-twap     bit15-twap (Strat4) + brti-scraper-prod              REAL MONEY
-#   prod-fade     bit15-fade (Strat5) + brti-scraper-prod              REAL MONEY
+#   prod-twap     bit15-twap (Strat4)                                  REAL MONEY
+#   prod-fade     bit15-fade (Strat5)                                  REAL MONEY
 #   scraper-prod  brti-scraper-prod on its own
 #   demo-15min    bit15-demo, -yolo, -twap, -fade + brti-scraper       paper money
 #   demo-1hour    bit15-demo-1hour                                     paper money
@@ -20,13 +20,14 @@
 # docker compose --profile demo-15min up -d --build bit15-demo-twap   # one container (pulls in nothing else)
 
 # Prod
-# docker compose --profile prod up -d --build            # bit15-15min + bit15-1hour
+# docker compose --profile prod up -d --build            # bit15-15min + bit15-1hour + brti-scraper-prod
 # docker compose --profile prod-strat3 up -d --build     # bit15-strat3
-# docker compose --profile prod-twap up -d --build       # bit15-twap + brti-scraper-prod
-# docker compose --profile prod-fade up -d --build       # bit15-fade + brti-scraper-prod
-# docker compose --profile prod-twap --profile prod-fade up -d --build   # both, sharing one scraper
+# docker compose --profile prod-twap up -d --build       # bit15-twap
+# docker compose --profile prod-fade up -d --build       # bit15-fade
+# docker compose --profile prod-twap --profile prod-fade up -d --build   # both
 
-# Only Strat4/Strat5 read BRTI prices, so only those containers need a scraper.
+# The scraper (headless Chromium, memory-heavy) only feeds Strat1 (yolo) via BtcPriceHub.
+# Strat4/Strat5 get BRTI straight from Kalshi's WebSocket (BrtiIndexStream) and don't need it.
 # Don't run prod and prod-strat3 together: both run Strat3 and it would double-trade.
 
 x-bit15: &bit15
@@ -56,14 +57,14 @@ x-scraper: &scraper
 services:
   # ─── PRODUCTION (real money) ────────────────────────────────────────────────
 
-  # Feeds BRTI prices to the prod Strat4/Strat5 containers.
+  # Feeds BRTI prices to prod Strat1 (bit15-15min).
   brti-scraper-prod:
     <<: *scraper
-    profiles: ["scraper-prod", "prod-twap", "prod-fade"]
+    profiles: ["scraper-prod", "prod"]
     container_name: brti-scraper-prod
     environment:
       TZ: America/New_York
-      SPRING_WS_ENDPOINTS: "ws://bit15-twap:8080/ws/btc-price,ws://bit15-fade:8080/ws/btc-price"
+      SPRING_WS_ENDPOINTS: "ws://bit15-15min:8080/ws/btc-price"
 
   # Strat1 + Strat3 (fifteen-min defaults).
   bit15-15min:
@@ -137,14 +138,14 @@ services:
 
   # ─── DEMO (Kalshi paper money) ──────────────────────────────────────────────
 
-  # Feeds BRTI prices to the demo Strat4/Strat5 containers.
+  # Feeds BRTI prices to demo Strat1 (bit15-demo-yolo).
   brti-scraper:
     <<: *scraper
     profiles: ["scraper-test", "demo-15min"]
     container_name: brti-scraper
     environment:
       TZ: America/New_York
-      SPRING_WS_ENDPOINTS: "ws://bit15-demo-twap:8080/ws/btc-price,ws://bit15-demo-fade:8080/ws/btc-price"
+      SPRING_WS_ENDPOINTS: "ws://bit15-demo-yolo:8080/ws/btc-price"
 
   # Strat3 only (the demo Spring profile turns Strat1 off).
   bit15-demo:
