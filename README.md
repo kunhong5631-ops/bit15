@@ -47,21 +47,73 @@ Docker Compose reads `.env` automatically. Spring Boot does **not**, so for loca
 
 ## Running
 
-### Demo (paper money)
+### Docker
 
-Use this to test strategies. It runs only `ApplyStrat3` against demo.kalshi.co:
+Every container belongs to a Compose profile, so nothing starts unless you name one. Run commands from the project root, and add `--build` after code changes.
+
+| Compose profile | Starts                                                         | Money |
+| --------------- | -------------------------------------------------------------- | ----- |
+| `prod`          | `bit15-15min` (Strat1 + Strat3), `bit15-1hour` (Strat2)        | Real  |
+| `prod-strat3`   | `bit15-strat3` (Strat3 only)                                   | Real  |
+| `prod-twap`     | `bit15-twap` (Strat4) + `brti-scraper-prod`                    | Real  |
+| `prod-fade`     | `bit15-fade` (Strat5) + `brti-scraper-prod`                    | Real  |
+| `scraper-prod`  | `brti-scraper-prod` on its own                                 | —     |
+| `demo-15min`    | `bit15-demo`, `bit15-demo-yolo`, `bit15-demo-twap`, `bit15-demo-fade` + `brti-scraper` | Paper |
+| `demo-1hour`    | `bit15-demo-1hour`                                             | Paper |
+| `scraper-test`  | `brti-scraper` on its own                                      | —     |
+
+> **Don't run `prod` and `prod-strat3` together:** both run Strat3, so it would double-trade. `bit15-twap` and `bit15-fade` have dry run turned off and place real orders.
+
+#### Start
 
 ```bash
-docker compose --profile demo up -d --build bit15-demo
-docker logs -f bit15-demo
-docker compose --profile demo down
+# Demo (paper money)
+docker compose --profile demo-15min up -d --build                   # all 15-min demo containers + scraper
+docker compose --profile demo-1hour up -d --build
+docker compose --profile demo-15min up -d --build bit15-demo-twap   # just one container
+
+# Production (real money)
+docker compose --profile prod up -d --build
+docker compose --profile prod-strat3 up -d --build
+docker compose --profile prod-twap up -d --build
+docker compose --profile prod-fade up -d --build
+docker compose --profile prod-twap --profile prod-fade up -d --build   # both, sharing one scraper
 ```
 
-### Production
+#### Logs
 
 ```bash
-docker compose up -d --build   # bit15-15min on :8081, bit15-1hour on :8082
+docker ps                                   # what's running + ports
+docker compose logs -f bit15-twap           # follow one container
+docker compose --profile demo-15min logs -f # follow a whole profile
+docker logs --tail 200 bit15-fade           # last 200 lines
 ```
+
+#### Redeploy one container
+
+```bash
+docker compose --profile prod-twap up -d --build bit15-twap   # rebuilds only bit15-twap; the scraper keeps running
+```
+
+#### Stop
+
+```bash
+docker compose --profile demo-15min down    # stop + remove a whole profile
+docker compose stop bit15-demo-yolo         # stop one, keep the container
+docker compose rm -sf bit15-demo-yolo       # stop + remove one
+```
+
+Always pass `--profile` to `down`. Without it, Compose doesn't see the services in that profile and leaves them running.
+
+#### Ports
+
+| Container      | Port | Container          | Port |
+| -------------- | ---- | ------------------ | ---- |
+| `bit15-15min`  | 8081 | `bit15-demo`       | 8083 |
+| `bit15-1hour`  | 8082 | `bit15-demo-1hour` | 8084 |
+| `bit15-twap`   | 8088 | `bit15-demo-yolo`  | 8085 |
+| `bit15-fade`   | 8089 | `bit15-demo-twap`  | 8086 |
+| `bit15-strat3` | 8090 | `bit15-demo-fade`  | 8087 |
 
 ### Locally
 
@@ -73,7 +125,7 @@ Requires JDK 21.
 ./gradlew bootRun --args="--spring.profiles.active=fifteen-min,demo"   # demo keys
 ```
 
-### Profiles
+### Spring profiles
 
 | Profile       | Effect                                                                                                                                    |
 | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |

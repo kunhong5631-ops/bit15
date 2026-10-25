@@ -1,217 +1,212 @@
-# docker compose --profile demo --profile scraper up -d --build   # demo + scraper only
-# docker compose --profile prod up -d --build                     # production
-# docker compose logs -f brti-scraper bit15-demo-yolo bit15-demo
-# docker compose --profile demo --profile scraper --profile prod logs -f
-# docker compose --profile demo --profile scraper down -v
+# Profiles (combine freely with multiple --profile flags):
+#   prod          bit15-15min (Strat1+Strat3) + bit15-1hour            REAL MONEY
+#   prod-strat3   bit15-strat3 (Strat3 only)                           REAL MONEY
+#   prod-twap     bit15-twap (Strat4) + brti-scraper-prod              REAL MONEY
+#   prod-fade     bit15-fade (Strat5) + brti-scraper-prod              REAL MONEY
+#   scraper-prod  brti-scraper-prod on its own
+#   demo-15min    bit15-demo, -yolo, -twap, -fade + brti-scraper       paper money
+#   demo-1hour    bit15-demo-1hour                                     paper money
+#   scraper-test  brti-scraper on its own
+#
+# docker compose --profile demo-15min up -d --build
+# docker compose --profile prod-twap --profile prod-fade up -d --build
+# docker compose --profile demo-15min logs -f
+# docker compose --profile demo-15min down
 # docker compose rm -sf bit15-demo-yolo
+
+# Demo
+# docker compose --profile demo-15min up -d --build      # bit15-demo, -yolo, -twap, -fade + brti-scraper
+# docker compose --profile demo-1hour up -d --build      # bit15-demo-1hour
+# docker compose --profile demo-15min up -d --build bit15-demo-twap   # one container (pulls in nothing else)
+
+# Prod
+# docker compose --profile prod up -d --build            # bit15-15min + bit15-1hour
+# docker compose --profile prod-strat3 up -d --build     # bit15-strat3
+# docker compose --profile prod-twap up -d --build       # bit15-twap + brti-scraper-prod
+# docker compose --profile prod-fade up -d --build       # bit15-fade + brti-scraper-prod
+# docker compose --profile prod-twap --profile prod-fade up -d --build   # both, sharing one scraper
+
+# Only Strat4/Strat5 read BRTI prices, so only those containers need a scraper.
+# Don't run prod and prod-strat3 together: both run Strat3 and it would double-trade.
+
+x-bit15: &bit15
+  build:
+    context: .
+    dockerfile: Dockerfile
+  volumes:
+    - ${KAL_CREDENTIALS_DIR}:/app/keys:ro
+
+x-prod-env: &prod-env
+  KAL_API_KEY: ${KAL_API_KEY}
+  KAL_PRIVATE_KEY_PATH: /app/keys/kalshi-private-key.pem
+  CMC_API_KEY: ${CMC_API_KEY}
+
+x-demo-env: &demo-env
+  KAL_DEMO_API_KEY: ${KAL_DEMO_API_KEY}
+  KAL_DEMO_PRIVATE_KEY_PATH1: /app/keys/kalshi-demo-private-key.pem
+  CMC_API_KEY: ${CMC_API_KEY}
+
+x-scraper: &scraper
+  build:
+    context: C:/Users/kunho/Scraper/brti-scraper
+  init: true
+  stop_grace_period: 15s
+  restart: unless-stopped
+
 services:
-  # PROD scraper: feeds only the real-money containers. Starts with any prod profile.
-  #   docker compose --profile prod-twap up -d --build     (scraper comes along automatically)
+  # ─── PRODUCTION (real money) ────────────────────────────────────────────────
+
+  # Feeds BRTI prices to the prod Strat4/Strat5 containers.
   brti-scraper-prod:
-    profiles: ["scraper-prod", "prod", "prod-twap", "prod-fade"]
-    build:
-      context: C:/Users/kunho/Scraper/brti-scraper
+    <<: *scraper
+    profiles: ["scraper-prod", "prod-twap", "prod-fade"]
     container_name: brti-scraper-prod
-    init: true
-    stop_grace_period: 15s
     environment:
       TZ: America/New_York
-      # SPRING_WS_ENDPOINTS: "ws://bit15-15min:8080/ws/btc-price,ws://bit15-twap:8080/ws/btc-price,ws://bit15-fade:8080/ws/btc-price"
       SPRING_WS_ENDPOINTS: "ws://bit15-twap:8080/ws/btc-price,ws://bit15-fade:8080/ws/btc-price"
-    restart: unless-stopped
+
+  # Strat1 + Strat3 (fifteen-min defaults).
   bit15-15min:
+    <<: *bit15
     profiles: ["prod"]
-    build:
-      context: .
-      dockerfile: Dockerfile
     container_name: bit15-15min
     ports:
       - "8081:8080"
     environment:
+      <<: *prod-env
       SPRING_PROFILES_ACTIVE: fifteen-min
-      KAL_API_KEY: ${KAL_API_KEY}
-      KAL_PRIVATE_KEY_PATH: /app/keys/kalshi-private-key.pem
-      CMC_API_KEY: ${CMC_API_KEY}
-    volumes:
-      - ${KAL_CREDENTIALS_DIR}:/app/keys:ro
     restart: unless-stopped
 
+  # Strat2 hourly.
   bit15-1hour:
+    <<: *bit15
     profiles: ["prod"]
-    build:
-      context: .
-      dockerfile: Dockerfile
     container_name: bit15-1hour
     ports:
       - "8082:8080"
     environment:
+      <<: *prod-env
       SPRING_PROFILES_ACTIVE: one-hour
-      KAL_API_KEY: ${KAL_API_KEY}
-      KAL_PRIVATE_KEY_PATH: /app/keys/kalshi-private-key.pem
-      CMC_API_KEY: ${CMC_API_KEY}
-    volumes:
-      - ${KAL_CREDENTIALS_DIR}:/app/keys:ro
     restart: unless-stopped
 
-  # Strat4 PRODUCTION (real money), final-minute TWAP (ApplyStrat4) only. Opt-in profile:
-  #   docker compose --profile prod-twap --profile scraper up -d --build bit15-twap
-  # Dry run unless STRAT4_PROD_DRYRUN=false is set in .env or the shell.
+  # Strat3 only. No dry-run switch: trades live as soon as it starts.
+  bit15-strat3:
+    <<: *bit15
+    profiles: ["prod-strat3"]
+    container_name: bit15-strat3
+    ports:
+      - "8090:8080"
+    environment:
+      <<: *prod-env
+      SPRING_PROFILES_ACTIVE: fifteen-min
+      STRAT1_ENABLED: "false"
+      STRAT3_ENABLED: "true"
+    restart: unless-stopped
+
+  # Strat4 final-minute TWAP only. LIVE: STRAT4_DRYRUN is "false".
   bit15-twap:
+    <<: *bit15
     profiles: ["prod-twap"]
-    build:
-      context: .
-      dockerfile: Dockerfile
     container_name: bit15-twap
     ports:
       - "8088:8080"
     environment:
+      <<: *prod-env
       SPRING_PROFILES_ACTIVE: fifteen-min
       STRAT1_ENABLED: "false"
       STRAT3_ENABLED: "false"
       STRAT4_ENABLED: "true"
-      STRAT4_DRYRUN: ${STRAT4_PROD_DRYRUN:-true}
-      KAL_API_KEY: ${KAL_API_KEY}
-      KAL_PRIVATE_KEY_PATH: /app/keys/kalshi-private-key.pem
-      CMC_API_KEY: ${CMC_API_KEY}
-    volumes:
-      - ${KAL_CREDENTIALS_DIR}:/app/keys:ro
+      STRAT4_DRYRUN: "false"
     restart: unless-stopped
 
-  # Strat5 PRODUCTION (real money), panic-fade (ApplyStrat5) only. Opt-in profile:
-  #   docker compose --profile prod-fade --profile scraper up -d --build bit15-fade
-  # Dry run unless STRAT5_PROD_DRYRUN=false is set in .env or the shell.
+  # Strat5 panic-fade only. LIVE: STRAT5_DRYRUN is "false".
   bit15-fade:
+    <<: *bit15
     profiles: ["prod-fade"]
-    build:
-      context: .
-      dockerfile: Dockerfile
     container_name: bit15-fade
     ports:
       - "8089:8080"
     environment:
+      <<: *prod-env
       SPRING_PROFILES_ACTIVE: fifteen-min
       STRAT1_ENABLED: "false"
       STRAT3_ENABLED: "false"
       STRAT5_ENABLED: "true"
-      STRAT5_DRYRUN: ${STRAT5_PROD_DRYRUN:-true}
-      KAL_API_KEY: ${KAL_API_KEY}
-      KAL_PRIVATE_KEY_PATH: /app/keys/kalshi-private-key.pem
-      CMC_API_KEY: ${CMC_API_KEY}
-    volumes:
-      - ${KAL_CREDENTIALS_DIR}:/app/keys:ro
+      STRAT5_DRYRUN: "false"
     restart: unless-stopped
 
+  # ─── DEMO (Kalshi paper money) ──────────────────────────────────────────────
+
+  # Feeds BRTI prices to the demo Strat4/Strat5 containers.
   brti-scraper:
-    profiles: ["scraper-test"]
-    build:
-      context: C:/Users/kunho/Scraper/brti-scraper
+    <<: *scraper
+    profiles: ["scraper-test", "demo-15min"]
     container_name: brti-scraper
-    init: true
-    stop_grace_period: 15s
     environment:
       TZ: America/New_York
-      SPRING_WS_ENDPOINTS: "ws://bit15-demo-yolo:8080/ws/btc-price,ws://bit15-demo-twap:8080/ws/btc-price,ws://bit15-demo-fade:8080/ws/btc-price"
-    restart: unless-stopped
+      SPRING_WS_ENDPOINTS: "ws://bit15-demo-twap:8080/ws/btc-price,ws://bit15-demo-fade:8080/ws/btc-price"
 
-  # Strat1 Kalshi demo (paper money), yolo strategy (ApplyStrat) only. Only starts when asked for:
-  #   docker compose --profile demo up -d --build bit15-demo-yolo
-  # ApplyStrat3 is switched off here so it doesn't double-trade alongside bit15-demo.
-  bit15-demo-yolo:
-    profiles: ["demo-15min"]
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: bit15-demo-yolo
-    ports:
-      - "8085:8080"
-    environment:
-      SPRING_PROFILES_ACTIVE: fifteen-min,demo
-      STRAT1_ENABLED: "true"
-      STRAT3_ENABLED: "false"
-      KAL_DEMO_API_KEY: ${KAL_DEMO_API_KEY}
-      KAL_DEMO_PRIVATE_KEY_PATH1: /app/keys/kalshi-demo-private-key.pem
-      CMC_API_KEY: ${CMC_API_KEY}
-    volumes:
-      - ${KAL_CREDENTIALS_DIR}:/app/keys:ro
-
-  # Strat2 Kalshi demo (paper money), hourly strategy (ApplyStrat2). Only starts when asked for:
-  #   docker compose --profile demo up -d --build bit15-demo-1hour
-  bit15-demo-1hour:
-    profiles: ["demo-1hour"]
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: bit15-demo-1hour
-    ports:
-      - "8084:8080"
-    environment:
-      SPRING_PROFILES_ACTIVE: one-hour,demo
-      KAL_DEMO_API_KEY: ${KAL_DEMO_API_KEY}
-      KAL_DEMO_PRIVATE_KEY_PATH1: /app/keys/kalshi-demo-private-key.pem
-      CMC_API_KEY: ${CMC_API_KEY}
-    volumes:
-      - ${KAL_CREDENTIALS_DIR}:/app/keys:ro
-
-  # Strat3 Kalshi demo (paper money), 15-min strategies. Only starts when asked for:
-  #   docker compose --profile demo up -d --build bit15-demo
+  # Strat3 only (the demo Spring profile turns Strat1 off).
   bit15-demo:
+    <<: *bit15
     profiles: ["demo-15min"]
-    build:
-      context: .
-      dockerfile: Dockerfile
     container_name: bit15-demo
     ports:
       - "8083:8080"
     environment:
+      <<: *demo-env
       SPRING_PROFILES_ACTIVE: fifteen-min,demo
-      KAL_DEMO_API_KEY: ${KAL_DEMO_API_KEY}
-      KAL_DEMO_PRIVATE_KEY_PATH1: /app/keys/kalshi-demo-private-key.pem
-      CMC_API_KEY: ${CMC_API_KEY}
-    volumes:
-      - ${KAL_CREDENTIALS_DIR}:/app/keys:ro
 
-  # Strat4 Kalshi demo (paper money), final-minute TWAP strategy (ApplyStrat4) only. Only starts when asked for:
-  #   docker compose --profile demo up -d --build bit15-demo-twap
-  # Dry run by default (logs what it would buy + each market's result); set STRAT4_DRYRUN "false" to place demo orders.
-  bit15-demo-twap:
+  # Strat1 yolo only. Strat3 off so it doesn't double-trade with bit15-demo.
+  bit15-demo-yolo:
+    <<: *bit15
     profiles: ["demo-15min"]
-    build:
-      context: .
-      dockerfile: Dockerfile
+    container_name: bit15-demo-yolo
+    ports:
+      - "8085:8080"
+    environment:
+      <<: *demo-env
+      SPRING_PROFILES_ACTIVE: fifteen-min,demo
+      STRAT1_ENABLED: "true"
+      STRAT3_ENABLED: "false"
+
+  # Strat4 TWAP only. Places demo orders; set STRAT4_DRYRUN "true" to only log.
+  bit15-demo-twap:
+    <<: *bit15
+    profiles: ["demo-15min"]
     container_name: bit15-demo-twap
     ports:
       - "8086:8080"
     environment:
+      <<: *demo-env
       SPRING_PROFILES_ACTIVE: fifteen-min,demo
       STRAT1_ENABLED: "false"
       STRAT3_ENABLED: "false"
       STRAT4_ENABLED: "true"
       STRAT4_DRYRUN: "false"
-      KAL_DEMO_API_KEY: ${KAL_DEMO_API_KEY}
-      KAL_DEMO_PRIVATE_KEY_PATH1: /app/keys/kalshi-demo-private-key.pem
-      CMC_API_KEY: ${CMC_API_KEY}
-    volumes:
-      - ${KAL_CREDENTIALS_DIR}:/app/keys:ro
 
-  # Strat5 Kalshi demo (paper money), panic-fade strategy (ApplyStrat5) only. Only starts when asked for:
-  #   docker compose --profile demo up -d --build bit15-demo-fade
-  # Dry run by default; set STRAT5_DRYRUN "false" to place demo orders.
+  # Strat5 panic-fade only. Places demo orders; set STRAT5_DRYRUN "true" to only log.
   bit15-demo-fade:
+    <<: *bit15
     profiles: ["demo-15min"]
-    build:
-      context: .
-      dockerfile: Dockerfile
     container_name: bit15-demo-fade
     ports:
       - "8087:8080"
     environment:
+      <<: *demo-env
       SPRING_PROFILES_ACTIVE: fifteen-min,demo
       STRAT1_ENABLED: "false"
       STRAT3_ENABLED: "false"
       STRAT5_ENABLED: "true"
       STRAT5_DRYRUN: "false"
-      KAL_DEMO_API_KEY: ${KAL_DEMO_API_KEY}
-      KAL_DEMO_PRIVATE_KEY_PATH1: /app/keys/kalshi-demo-private-key.pem
-      CMC_API_KEY: ${CMC_API_KEY}
-    volumes:
-      - ${KAL_CREDENTIALS_DIR}:/app/keys:ro
+
+  # Strat2 hourly.
+  bit15-demo-1hour:
+    <<: *bit15
+    profiles: ["demo-1hour"]
+    container_name: bit15-demo-1hour
+    ports:
+      - "8084:8080"
+    environment:
+      <<: *demo-env
+      SPRING_PROFILES_ACTIVE: one-hour,demo
