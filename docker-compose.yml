@@ -36,6 +36,8 @@ x-bit15: &bit15
     dockerfile: Dockerfile
   volumes:
     - ${KAL_CREDENTIALS_DIR}:/app/keys:ro
+    # Log file, trades CSV and stats per container: ./logs/<container>.log, -trades.csv, -stats.txt
+    - ./logs:/app/logs
 
 x-prod-env: &prod-env
   KAL_API_KEY: ${KAL_API_KEY}
@@ -75,6 +77,7 @@ services:
       - "8081:8080"
     environment:
       <<: *prod-env
+      BOT_NAME: bit15-15min
       SPRING_PROFILES_ACTIVE: fifteen-min
     restart: unless-stopped
 
@@ -87,6 +90,7 @@ services:
       - "8082:8080"
     environment:
       <<: *prod-env
+      BOT_NAME: bit15-1hour
       SPRING_PROFILES_ACTIVE: one-hour
     restart: unless-stopped
 
@@ -99,6 +103,7 @@ services:
       - "8090:8080"
     environment:
       <<: *prod-env
+      BOT_NAME: bit15-strat3
       SPRING_PROFILES_ACTIVE: fifteen-min
       STRAT1_ENABLED: "false"
       STRAT3_ENABLED: "true"
@@ -113,6 +118,7 @@ services:
       - "8088:8080"
     environment:
       <<: *prod-env
+      BOT_NAME: bit15-twap
       SPRING_PROFILES_ACTIVE: fifteen-min
       STRAT1_ENABLED: "false"
       STRAT3_ENABLED: "false"
@@ -129,6 +135,7 @@ services:
       - "8089:8080"
     environment:
       <<: *prod-env
+      BOT_NAME: bit15-fade
       SPRING_PROFILES_ACTIVE: fifteen-min
       STRAT1_ENABLED: "false"
       STRAT3_ENABLED: "false"
@@ -156,6 +163,7 @@ services:
       - "8083:8080"
     environment:
       <<: *demo-env
+      BOT_NAME: bit15-demo
       SPRING_PROFILES_ACTIVE: fifteen-min,demo
 
   # Strat1 yolo only. Strat3 off so it doesn't double-trade with bit15-demo.
@@ -167,6 +175,7 @@ services:
       - "8085:8080"
     environment:
       <<: *demo-env
+      BOT_NAME: bit15-demo-yolo
       SPRING_PROFILES_ACTIVE: fifteen-min,demo
       STRAT1_ENABLED: "true"
       STRAT3_ENABLED: "false"
@@ -180,6 +189,7 @@ services:
       - "8086:8080"
     environment:
       <<: *demo-env
+      BOT_NAME: bit15-demo-twap
       SPRING_PROFILES_ACTIVE: fifteen-min,demo
       STRAT1_ENABLED: "false"
       STRAT3_ENABLED: "false"
@@ -195,6 +205,7 @@ services:
       - "8087:8080"
     environment:
       <<: *demo-env
+      BOT_NAME: bit15-demo-fade
       SPRING_PROFILES_ACTIVE: fifteen-min,demo
       STRAT1_ENABLED: "false"
       STRAT3_ENABLED: "false"
@@ -210,4 +221,5 @@ services:
       - "8084:8080"
     environment:
       <<: *demo-env
+      BOT_NAME: bit15-demo-1hour
       SPRING_PROFILES_ACTIVE: one-hour,demo
