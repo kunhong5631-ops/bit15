@@ -1,5 +1,6 @@
 # Profiles (combine freely with multiple --profile flags):
-#   prod          bit15-15min (Strat1+Strat3) + bit15-1hour             REAL MONEY
+#   prod-strat1   bit15-15min (Strat1 only)                            REAL MONEY
+#   prod-strat2   bit15-1hour (Strat2 hourly)                          REAL MONEY
 #   prod-strat3   bit15-strat3 (Strat3 only)                           REAL MONEY
 #   prod-twap     bit15-twap (Strat4)                                  REAL MONEY
 #   prod-fade     bit15-fade (Strat5)                                  REAL MONEY
@@ -31,7 +32,7 @@
 # Every strategy that needs BTC (Strat1/4/5/6) reads BRTI straight from Kalshi's WebSocket
 # (BrtiIndexStream). The scrapers (headless Chromium, memory-heavy) are no longer needed and only
 # start with their own profiles, scraper-prod / scraper-test.
-# Don't run prod and prod-strat3 together: both run Strat3 and it would double-trade.
+# Each prod container runs exactly one strategy, so any prod profiles can run together.
 
 x-bit15: &bit15
   build:
@@ -69,7 +70,7 @@ services:
       TZ: America/New_York
       SPRING_WS_ENDPOINTS: "ws://bit15-15min:8080/ws/btc-price"
 
-  # Strat1 + Strat3 (fifteen-min defaults).
+  # Strat1 (yolo) only. Strat3 is on by default in fifteen-min, so it's turned off here (bit15-strat3 runs it).
   bit15-15min:
     <<: *bit15
     profiles: ["prod-strat1"]
@@ -80,6 +81,8 @@ services:
       <<: *prod-env
       BOT_NAME: bit15-15min
       SPRING_PROFILES_ACTIVE: fifteen-min
+      STRAT1_ENABLED: "true"
+      STRAT3_ENABLED: "false"
     restart: unless-stopped
 
   # Strat2 hourly.

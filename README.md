@@ -54,7 +54,8 @@ Every container belongs to a Compose profile, so nothing starts unless you name 
 
 | Compose profile | Starts                                                         | Money |
 | --------------- | -------------------------------------------------------------- | ----- |
-| `prod`          | `bit15-15min` (Strat1 + Strat3), `bit15-1hour` (Strat2)        | Real  |
+| `prod-strat1`   | `bit15-15min` (Strat1 only)                                    | Real  |
+| `prod-strat2`   | `bit15-1hour` (Strat2)                                         | Real  |
 | `prod-strat3`   | `bit15-strat3` (Strat3 only)                                   | Real  |
 | `prod-twap`     | `bit15-twap` (Strat4)                                          | Real  |
 | `prod-fade`     | `bit15-fade` (Strat5)                                          | Real  |
@@ -64,7 +65,7 @@ Every container belongs to a Compose profile, so nothing starts unless you name 
 | `demo-1hour`    | `bit15-demo-1hour`                                             | Paper |
 | `scraper-test`  | `brti-scraper` on its own                                      | —     |
 
-> **Don't run `prod` and `prod-strat3` together:** both run Strat3, so it would double-trade. `bit15-twap` and `bit15-fade` have dry run turned off and place real orders.
+> Each prod container runs exactly one strategy, so the prod profiles can be combined freely. `bit15-twap` and `bit15-fade` have dry run turned off and place real orders.
 >
 > No strategy needs the BRTI scrapers any more: Strat1/4/5/6 read BRTI directly from Kalshi's WebSocket. The scrapers (headless Chromium, memory-heavy) only start with `scraper-prod` / `scraper-test`.
 
@@ -77,7 +78,7 @@ docker compose --profile demo-1hour up -d --build
 docker compose --profile demo-15min up -d --build bit15-demo-twap   # just one container
 
 # Production (real money)
-docker compose --profile prod up -d --build
+docker compose --profile prod-strat1 --profile prod-strat2 up -d --build
 docker compose --profile prod-strat3 up -d --build
 docker compose --profile prod-twap up -d --build
 docker compose --profile prod-fade up -d --build
@@ -114,7 +115,7 @@ ls logs/bit15-fade/archive/
 #### Redeploy one container
 
 ```bash
-docker compose --profile prod up -d --build bit15-15min      # rebuilds only bit15-15min; bit15-1hour keeps running
+docker compose --profile prod-strat1 up -d --build bit15-15min   # rebuilds only bit15-15min
 ```
 
 #### Stop
