@@ -47,6 +47,8 @@ public class ApplyStrat3 {
     private static final String TIMER_TICK = "";
     /** After a buy/sell fills nothing, wait this long before retrying unless the price changes. */
     private static final long RETRY_BACKOFF_MS = 5_000;
+    /** ...and never retry sooner than this, even at a new price (Kalshi rate-limits order posts). */
+    private static final long MIN_RETRY_MS = 1_000;
 
     private final FifteenMinMarketTracker marketTracker;
     private final OrderExecutor orderExecutor;
@@ -285,9 +287,11 @@ public class ApplyStrat3 {
 
     /** True if the last buy at this same ask filled nothing less than the backoff ago. */
     private boolean recentlyUnfilledBuyAt(BigDecimal ask) {
-        return unfilledBuyAtAsk != null
-                && unfilledBuyAtAsk.compareTo(ask) == 0
-                && System.currentTimeMillis() - unfilledBuyAtMillis < RETRY_BACKOFF_MS;
+        if (unfilledBuyAtAsk == null) {
+            return false;
+        }
+        long since = System.currentTimeMillis() - unfilledBuyAtMillis;
+        return since < MIN_RETRY_MS || (unfilledBuyAtAsk.compareTo(ask) == 0 && since < RETRY_BACKOFF_MS);
     }
 
     /**
@@ -345,7 +349,10 @@ public class ApplyStrat3 {
             sell = orderExecutor.submit(position.ticker, position.side, "sell", position.remaining, limit,
                     OrderExecutor.IMMEDIATE_OR_CANCEL);
         } catch (Exception e) {
-            // Sells are reduce-only, so retrying on the next signal can't over-sell.
+            // Sells are reduce-only, so retrying can't over-sell. Back off like a no-fill so a
+            // rate limit (429) isn't answered with another order on the very next book update.
+            position.unfilledAtBid = bid;
+            position.unfilledAtMillis = System.currentTimeMillis();
             log.error("Strat3 — SELL {} {} x{} @ {} failed, will retry",
                     position.side, position.ticker, position.remaining, limit, e);
             return;
@@ -375,9 +382,13 @@ public class ApplyStrat3 {
 
     /** True if the last sell attempt at this same best bid filled nothing less than the backoff ago. */
     private boolean recentlyUnfilledAt(BigDecimal bid) {
-        return position.unfilledAtBid != null
-                && position.unfilledAtBid.compareTo(bid) == 0
-                && System.currentTimeMillis() - position.unfilledAtMillis < RETRY_BACKOFF_MS;
+        if (position.unfilledAtBid == null) {
+            return false;
+        }
+        long since = System.currentTimeMillis() - position.unfilledAtMillis;
+        // A flickering bid (0.42 -> 0.43 -> 0.42) counts as a change, so also wait MIN_RETRY_MS whatever the price
+        return since < MIN_RETRY_MS
+                || (position.unfilledAtBid.compareTo(bid) == 0 && since < RETRY_BACKOFF_MS);
     }
 
     /**

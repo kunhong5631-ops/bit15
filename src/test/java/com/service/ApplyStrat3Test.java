@@ -111,6 +111,38 @@ class ApplyStrat3Test {
     }
 
     @Test
+    void flickeringBidDoesNotFireASellOnEveryUpdate() {
+        when(orderExecutor.submit(any(), eq("no"), eq("buy"), eq(10), any(), any())).thenReturn(filled(10, "0.7000"));
+        signal();
+        ReflectionTestUtils.setField(position(), "takingProfit", true); // selling the leftover at the bid
+        when(orderExecutor.submit(any(), eq("no"), eq("sell"), anyInt(), any(), any())).thenReturn(filled(0, null));
+
+        for (String bid : new String[]{"0.42", "0.43", "0.42", "0.43"}) { // all within a few ms
+            book = new KalshiOrderBook("KXBTC15M-TEST");
+            book.setLevel("no", d(bid), d("5"));
+            book.setLevel("yes", d("0.55"), d("5"));
+            ReflectionTestUtils.invokeMethod(strat, "onSignalForBook", book, 13.0);
+        }
+        verify(orderExecutor, times(1)).submit(any(), any(), eq("sell"), anyInt(), any(), any());
+    }
+
+    @Test
+    void failedSellBacksOffInsteadOfRetryingOnTheNextUpdate() {
+        when(orderExecutor.submit(any(), eq("no"), eq("buy"), eq(10), any(), any())).thenReturn(filled(10, "0.7000"));
+        signal();
+        ReflectionTestUtils.setField(position(), "takingProfit", true);
+        when(orderExecutor.submit(any(), eq("no"), eq("sell"), anyInt(), any(), any()))
+                .thenThrow(new RuntimeException("Order failed 4xx: too_many_requests"));
+
+        book = new KalshiOrderBook("KXBTC15M-TEST");
+        book.setLevel("no", d("0.42"), d("5"));
+        book.setLevel("yes", d("0.55"), d("5"));
+        ReflectionTestUtils.invokeMethod(strat, "onSignalForBook", book, 13.0);
+        ReflectionTestUtils.invokeMethod(strat, "onSignalForBook", book, 13.0);
+        verify(orderExecutor, times(1)).submit(any(), any(), eq("sell"), anyInt(), any(), any());
+    }
+
+    @Test
     void takeProfitSweepsDownToEntryThenSellsTheLeftoverRightAway() {
         ReflectionTestUtils.setField(strat, "dollarsToSpend", 0.9); // 3 contracts
         ReflectionTestUtils.setField(strat, "takeProfit", d("0.02"));

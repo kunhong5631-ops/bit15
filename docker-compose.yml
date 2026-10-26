@@ -43,12 +43,10 @@ x-bit15: &bit15
 x-prod-env: &prod-env
   KAL_API_KEY: ${KAL_API_KEY}
   KAL_PRIVATE_KEY_PATH: /app/keys/kalshi-private-key.pem
-  CMC_API_KEY: ${CMC_API_KEY}
 
 x-demo-env: &demo-env
   KAL_DEMO_API_KEY: ${KAL_DEMO_API_KEY}
   KAL_DEMO_PRIVATE_KEY_PATH1: /app/keys/kalshi-demo-private-key.pem
-  CMC_API_KEY: ${CMC_API_KEY}
 
 x-scraper: &scraper
   build:
