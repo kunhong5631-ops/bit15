@@ -31,7 +31,7 @@ import java.util.Deque;
  */
 @Slf4j
 @Service
-@ConditionalOnExpression("${strat4.enabled:false} or ${strat5.enabled:false}")
+@ConditionalOnExpression("${strat4.enabled:false} or ${strat5.enabled:false} or ${strat6.enabled:false}")
 public class BrtiIndexStream {
     private static final String INDEX_ID = "BRTI";
     private static final long BUFFER_MS = 20 * 60_000; // covers a 15-min volatility window
