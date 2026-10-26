@@ -90,6 +90,8 @@ class ApplyStrat6Test {
         ReflectionTestUtils.setField(strat, "makerFeeRate", 0.0175);
         ReflectionTestUtils.setField(strat, "entryTimeoutSeconds", 60L);
         ReflectionTestUtils.setField(strat, "requoteCooldownSeconds", 5L);
+        ReflectionTestUtils.setField(strat, "cancelEdgeBuffer", 0.01);
+        ReflectionTestUtils.setField(strat, "idleOrderPollMs", 5000L);
         ReflectionTestUtils.setField(strat, "takeProfit", 0.04);
         ReflectionTestUtils.setField(strat, "stopLoss", 0.10);
         ReflectionTestUtils.setField(strat, "stopSlippage", 0.03);
@@ -196,5 +198,23 @@ class ApplyStrat6Test {
         strat.evaluate();
         assertNull(field("entry"), "one trade per market");
         verifyNoInteractions(orderExecutor, kalshiService);
+    }
+
+    @Test
+    void restingBuyIsPolledSlowlyWhileTheBookShowsNoFill() {
+        noBook("0.80", "0.82");
+        when(orderExecutor.submitMaker(any(), any(), any(), anyInt(), any())).thenReturn(response(0, null, "buy-1"));
+        strat.evaluate(); // quotes NO at 0.81
+
+        noBook("0.81", "0.82"); // our 0.81 bid is top of book, nobody is offering at 0.81: no fill possible
+        ReflectionTestUtils.setField(field("entry"), "lastPollMillis", System.currentTimeMillis() - 2_000);
+        strat.evaluate();
+        strat.evaluate();
+        verify(kalshiService, never()).getEventOrder(any());
+
+        noBook("0.80", "0.82"); // our bid vanished from the top: it may have filled, check now
+        when(kalshiService.getEventOrder("buy-1")).thenReturn(order("resting", 0, 6));
+        strat.evaluate();
+        verify(kalshiService, times(1)).getEventOrder("buy-1");
     }
 }

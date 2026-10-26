@@ -54,6 +54,7 @@ import java.time.OffsetDateTime;
 @RequiredArgsConstructor
 public class ApplyStrat6 {
     private static final String TIMER_TICK = "";
+    /** Fastest order-status check, used when the book suggests one of our orders just traded. */
     private static final long ORDER_POLL_MS = 1_000;
     private static final BigDecimal CENT = new BigDecimal("0.01");
 
@@ -86,6 +87,10 @@ public class ApplyStrat6 {
     private long entryTimeoutSeconds;
     @Value("${strat6.requoteCooldownSeconds}")
     private long requoteCooldownSeconds;
+    @Value("${strat6.cancelEdgeBuffer}")
+    private double cancelEdgeBuffer;
+    @Value("${strat6.idleOrderPollMs}")
+    private long idleOrderPollMs;
     @Value("${strat6.takeProfit}")
     private double takeProfit;
     @Value("${strat6.stopLoss}")
@@ -304,7 +309,7 @@ public class ApplyStrat6 {
             if (ask != null && ask.compareTo(entry.price) <= 0) {
                 bookEntryFill(entry.count - entry.filled, BigDecimal.ZERO);
             }
-        } else if (System.currentTimeMillis() - entry.lastPollMillis >= ORDER_POLL_MS) {
+        } else if (pollDue(entry.lastPollMillis, entryMayHaveFilled(book))) {
             entry.lastPollMillis = System.currentTimeMillis();
             resting = syncEntry();
         }
@@ -318,13 +323,37 @@ public class ApplyStrat6 {
             cancelWhy = "entry window over";
         } else if (System.currentTimeMillis() - entry.placedAtMillis >= entryTimeoutSeconds * 1000) {
             cancelWhy = "not filled in " + entryTimeoutSeconds + "s";
-        } else if (!(edge >= requiredEdge(entry.side))) {
+        } else if (!(edge >= requiredEdge(entry.side) - cancelEdgeBuffer)) {
+            // The buffer keeps a small dip in fair value from cancelling and re-posting every few seconds
             cancelWhy = "edge gone (" + String.format("%.3f", edge) + ")";
         }
         if (cancelWhy != null) {
             cancelEntry();
             finishEntry(cancelWhy);
         }
+    }
+
+    /**
+     * Order-status checks cost a REST call each (rate-limited, shared by every container on the key),
+     * so check every ORDER_POLL_MS only when the book hints at a fill, else every idleOrderPollMs.
+     */
+    private boolean pollDue(long lastPollMillis, boolean mayHaveFilled) {
+        long since = System.currentTimeMillis() - lastPollMillis;
+        return since >= (mayHaveFilled ? ORDER_POLL_MS : idleOrderPollMs);
+    }
+
+    /** Our bid should be the best bid; if it's gone from the top, or an ask reached it, it may have filled. */
+    private boolean entryMayHaveFilled(KalshiOrderBook book) {
+        BigDecimal bid = book.bestBid(entry.side);
+        BigDecimal ask = book.bestAsk(entry.side);
+        return bid == null || bid.compareTo(entry.price) < 0 || (ask != null && ask.compareTo(entry.price) <= 0);
+    }
+
+    /** Our sell should be the best ask; if it's gone from the top, or a bid reached it, it may have filled. */
+    private boolean exitMayHaveFilled(KalshiOrderBook book) {
+        BigDecimal bid = book.bestBid(position.side);
+        BigDecimal ask = book.bestAsk(position.side);
+        return ask == null || ask.compareTo(position.target) > 0 || (bid != null && bid.compareTo(position.target) >= 0);
     }
 
     /** Live: reads the resting buy and books new fills. Returns whether it's still resting. */
@@ -410,7 +439,7 @@ public class ApplyStrat6 {
                 return;
             }
         } else if (position.exitOrderId != null) {
-            if (System.currentTimeMillis() - position.lastPollMillis >= ORDER_POLL_MS) {
+            if (pollDue(position.lastPollMillis, exitMayHaveFilled(book))) {
                 position.lastPollMillis = System.currentTimeMillis();
                 syncMakerExit();
                 if (position == null) {
