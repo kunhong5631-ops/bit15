@@ -6,12 +6,12 @@ A Spring Boot bot that trades Kalshi's Bitcoin prediction markets: the **15-minu
 
 | Strategy                    | Profile       | Market | Idea                                                                                                                                                                                                                 |
 | --------------------------- | ------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ApplyStrat` (yolo)         | `fifteen-min` | 15-min | Between `yoloWindowStartSecondsLeft` and `yoloWindowEndSecondsLeft` before close (default 80s → 15s), if BTC is still within `yoloPriceRange` of the baseline and one side pays more than `yoloMultiplier`x, buy that side. Uses the live WebSocket order book.                                                                        |
+| `ApplyStrat` (yolo)         | `fifteen-min` | 15-min | Between `yoloWindowStartSecondsLeft` and `yoloWindowEndSecondsLeft` before close (default 80s → 15s), if the official BRTI is within `yoloPriceRange` of the strike, one side pays more than `yoloMultiplier`x, and the last `yoloTrendWindowSeconds` of BRTI (T-60 → T-1) moved at least `yoloMinTrend` dollars toward that side, buy it immediately. Uses the live WebSocket order book and Kalshi's BRTI feed.                                                                        |
 | `ApplyStrat2`               | `one-hour`    | Hourly | At the start of each hour, buys YES on the lowest strike priced at `targetPrice` (1¢) and NO on the highest strike priced at `targetPrice`, splitting `maxSpendPerHour` evenly between them, and holds both to settlement. |
 | `ApplyStrat3` (early scalp) | `fifteen-min` | 15-min | In the first minutes of a market, buys whichever side drops to `buyThreshold` or below, then takes profit with a target that shrinks every minute, and force-sells before close. Uses the live WebSocket order book. |
 | `ApplyStrat6` (favorite maker) | `fifteen-min` | 15-min | Between `entryStartSecondsLeft` and `entryStopSecondsLeft` (default 720s → 180s), finds the favorite (ask between `minPrice` and `maxPrice`, 70¢–92¢). If BRTI fair value beats our bid by `minEdge` after the maker fee (YES needs `yesExtraEdge` more), rests a post-only buy 1¢ above the best bid. Then rests a post-only sell at entry + `takeProfit`, stops out if fair value falls `stopLoss` below entry, and otherwise holds to settlement. Makers lose far less than takers on Kalshi, favorites are slightly underpriced, and YES is overbet. Dry run by default. |
 
-`ApplyStrat` gets the BTC price through `BtcPriceHub`: BRTI ticks pushed by the local scraper to `ws://host:port/ws/btc-price` (or `POST /api/btc-price`) are primary; if none arrive for `btcPrice.brtiFreshSeconds`, it falls back to the median of live Coinbase, Kraken and Bitstamp trades. `ApplyStrat2` and `ApplyStrat3` only need Kalshi.
+`ApplyStrat`, `ApplyStrat4`, `ApplyStrat5` and `ApplyStrat6` read the official BRTI from Kalshi's WebSocket (`BrtiIndexStream`). `ApplyStrat2` and `ApplyStrat3` only need Kalshi's order book.
 
 ## Setup
 
@@ -54,25 +54,25 @@ Every container belongs to a Compose profile, so nothing starts unless you name 
 
 | Compose profile | Starts                                                         | Money |
 | --------------- | -------------------------------------------------------------- | ----- |
-| `prod`          | `bit15-15min` (Strat1 + Strat3), `bit15-1hour` (Strat2) + `brti-scraper-prod` | Real  |
+| `prod`          | `bit15-15min` (Strat1 + Strat3), `bit15-1hour` (Strat2)        | Real  |
 | `prod-strat3`   | `bit15-strat3` (Strat3 only)                                   | Real  |
 | `prod-twap`     | `bit15-twap` (Strat4)                                          | Real  |
 | `prod-fade`     | `bit15-fade` (Strat5)                                          | Real  |
 | `prod-favorite` | `bit15-favorite` (Strat6)                                      | Dry run until `STRAT6_DRYRUN: "false"` |
 | `scraper-prod`  | `brti-scraper-prod` on its own                                 | —     |
-| `demo-15min`    | `bit15-demo`, `bit15-demo-yolo`, `bit15-demo-twap`, `bit15-demo-fade`, `bit15-demo-favorite` + `brti-scraper` | Paper |
+| `demo-15min`    | `bit15-demo`, `bit15-demo-yolo`, `bit15-demo-twap`, `bit15-demo-fade`, `bit15-demo-favorite` | Paper |
 | `demo-1hour`    | `bit15-demo-1hour`                                             | Paper |
 | `scraper-test`  | `brti-scraper` on its own                                      | —     |
 
 > **Don't run `prod` and `prod-strat3` together:** both run Strat3, so it would double-trade. `bit15-twap` and `bit15-fade` have dry run turned off and place real orders.
 >
-> The BRTI scrapers run a headless Chromium (memory-heavy) and only feed Strat1 (`bit15-15min`, `bit15-demo-yolo`). Strat4/Strat5 read BRTI directly from Kalshi's WebSocket and don't need a scraper.
+> No strategy needs the BRTI scrapers any more: Strat1/4/5/6 read BRTI directly from Kalshi's WebSocket. The scrapers (headless Chromium, memory-heavy) only start with `scraper-prod` / `scraper-test`.
 
 #### Start
 
 ```bash
 # Demo (paper money)
-docker compose --profile demo-15min up -d --build                   # all 15-min demo containers + scraper
+docker compose --profile demo-15min up -d --build                   # all 15-min demo containers
 docker compose --profile demo-1hour up -d --build
 docker compose --profile demo-15min up -d --build bit15-demo-twap   # just one container
 
@@ -114,7 +114,7 @@ ls logs/bit15-fade/archive/
 #### Redeploy one container
 
 ```bash
-docker compose --profile prod up -d --build bit15-15min      # rebuilds only bit15-15min; the scraper keeps running
+docker compose --profile prod up -d --build bit15-15min      # rebuilds only bit15-15min; bit15-1hour keeps running
 ```
 
 #### Stop

@@ -21,7 +21,9 @@ import reactor.util.retry.Retry;
 import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
+import java.util.List;
 
 /**
  * Official BRTI from Kalshi's authenticated "cfbenchmarks_value" WebSocket channel (~1 tick/s).
@@ -31,7 +33,8 @@ import java.util.Deque;
  */
 @Slf4j
 @Service
-@ConditionalOnExpression("${strat4.enabled:false} or ${strat5.enabled:false} or ${strat6.enabled:false}")
+// strat1.enabled defaults to true like ApplyStrat's own condition (one-hour turns it off explicitly)
+@ConditionalOnExpression("${strat1.enabled:true} or ${strat4.enabled:false} or ${strat5.enabled:false} or ${strat6.enabled:false}")
 public class BrtiIndexStream {
     private static final String INDEX_ID = "BRTI";
     private static final long BUFFER_MS = 20 * 60_000; // covers a 15-min volatility window
@@ -91,6 +94,23 @@ public class BrtiIndexStream {
 
     public Tick latest() {
         return latest;
+    }
+
+    /** Ticks from the last windowSeconds before the latest tick (by source time), oldest first. */
+    public List<Tick> recentTicks(long windowSeconds) {
+        synchronized (ticks) {
+            if (ticks.isEmpty()) {
+                return List.of();
+            }
+            long cutoff = ticks.peekLast().timeMs() - windowSeconds * 1000;
+            List<Tick> recent = new ArrayList<>();
+            for (Tick t : ticks) {
+                if (t.timeMs() >= cutoff) {
+                    recent.add(t);
+                }
+            }
+            return recent;
+        }
     }
 
     /** Latest final-minute running average, or null if none received yet. */

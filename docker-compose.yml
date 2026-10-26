@@ -1,11 +1,11 @@
 # Profiles (combine freely with multiple --profile flags):
-#   prod          bit15-15min (Strat1+Strat3) + bit15-1hour + brti-scraper-prod   REAL MONEY
+#   prod          bit15-15min (Strat1+Strat3) + bit15-1hour             REAL MONEY
 #   prod-strat3   bit15-strat3 (Strat3 only)                           REAL MONEY
 #   prod-twap     bit15-twap (Strat4)                                  REAL MONEY
 #   prod-fade     bit15-fade (Strat5)                                  REAL MONEY
 #   prod-favorite bit15-favorite (Strat6)                              dry run until STRAT6_DRYRUN is "false"
 #   scraper-prod  brti-scraper-prod on its own
-#   demo-15min    bit15-demo, -yolo, -twap, -fade, -favorite + brti-scraper   paper money
+#   demo-15min    bit15-demo, -yolo, -twap, -fade, -favorite            paper money
 #   demo-1hour    bit15-demo-1hour                                     paper money
 #   scraper-test  brti-scraper on its own
 #
@@ -16,19 +16,20 @@
 # docker compose rm -sf bit15-demo-yolo
 
 # Demo
-# docker compose --profile demo-15min up -d --build      # bit15-demo, -yolo, -twap, -fade + brti-scraper
+# docker compose --profile demo-15min up -d --build      # bit15-demo, -yolo, -twap, -fade, -favorite
 # docker compose --profile demo-1hour up -d --build      # bit15-demo-1hour
 # docker compose --profile demo-15min up -d --build bit15-demo-twap   # one container (pulls in nothing else)
 
 # Prod
-# docker compose --profile prod up -d --build            # bit15-15min + bit15-1hour + brti-scraper-prod
+# docker compose --profile prod up -d --build            # bit15-15min + bit15-1hour
 # docker compose --profile prod-strat3 up -d --build     # bit15-strat3
 # docker compose --profile prod-twap up -d --build       # bit15-twap
 # docker compose --profile prod-fade up -d --build       # bit15-fade
 # docker compose --profile prod-twap --profile prod-fade up -d --build   # both
 
-# The scraper (headless Chromium, memory-heavy) only feeds Strat1 (yolo) via BtcPriceHub.
-# Strat4/Strat5 get BRTI straight from Kalshi's WebSocket (BrtiIndexStream) and don't need it.
+# Every strategy that needs BTC (Strat1/4/5/6) reads BRTI straight from Kalshi's WebSocket
+# (BrtiIndexStream). The scrapers (headless Chromium, memory-heavy) are no longer needed and only
+# start with their own profiles, scraper-prod / scraper-test.
 # Don't run prod and prod-strat3 together: both run Strat3 and it would double-trade.
 
 x-bit15: &bit15
@@ -58,10 +59,10 @@ x-scraper: &scraper
 services:
   # ─── PRODUCTION (real money) ────────────────────────────────────────────────
 
-  # Feeds BRTI prices to prod Strat1 (bit15-15min).
+  # Pushes scraped BRTI to bit15-15min's BtcPriceHub. Unused since Strat1 reads BrtiIndexStream.
   brti-scraper-prod:
     <<: *scraper
-    profiles: ["scraper-prod", "prod"]
+    profiles: ["scraper-prod"]
     container_name: brti-scraper-prod
     environment:
       TZ: America/New_York
@@ -161,10 +162,10 @@ services:
 
   # ─── DEMO (Kalshi paper money) ──────────────────────────────────────────────
 
-  # Feeds BRTI prices to demo Strat1 (bit15-demo-yolo).
+  # Pushes scraped BRTI to bit15-demo-yolo's BtcPriceHub. Unused since Strat1 reads BrtiIndexStream.
   brti-scraper:
     <<: *scraper
-    profiles: ["scraper-test", "demo-15min"]
+    profiles: ["scraper-test"]
     container_name: brti-scraper
     environment:
       TZ: America/New_York
