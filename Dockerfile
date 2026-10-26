@@ -26,6 +26,10 @@ FROM eclipse-temurin:21-jre-jammy AS run
 
 WORKDIR /app
 
+# Log timestamps (console and logs/*.log) in Eastern time instead of UTC.
+# Override per container with `TZ: <zone>` under environment in docker-compose.yml.
+ENV TZ=America/New_York
+
 # Run as a non-root user - good practice for anything handling API keys/private keys
 RUN useradd -r -u 1001 -m botuser
 # Log file + trades CSV + stats go here; docker-compose mounts ./logs over it
