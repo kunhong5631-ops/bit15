@@ -10,30 +10,20 @@ import org.springframework.web.reactive.function.client.WebClient;
 
 @Service
 public class FetchCrypto {
-    private final WebClient cmcwebClient;
     private final WebClient coinbaseWebClient;
     private final WebClient krakenWebClient;
     private final WebClient bitstampWebClient;
 
-    public FetchCrypto(@Qualifier("cmcWebClient") WebClient cmcwebClient,
+    public FetchCrypto(
                        @Qualifier("coinBaseWebClient") WebClient coinbaseWebClient,
                        @Qualifier("krakenWebClient") WebClient krakenWebClient,
                        @Qualifier("bitStampWebClient") WebClient bitstampWebClient) {
-        this.cmcwebClient = cmcwebClient;
         this.coinbaseWebClient = coinbaseWebClient;
         this.krakenWebClient = krakenWebClient;
         this.bitstampWebClient = bitstampWebClient;
     }
 
-    public double getBitcoinPriceFromCoinMarketCap() {
-        CoinMarketCapResponse response =
-                cmcwebClient.get()
-                        .retrieve()
-                        .bodyToMono(CoinMarketCapResponse.class)
-                        .block();
-        assert response != null;
-        return response.getData().get("BTC").getQuote().getUSD().getPrice();
-    }
+    // Removed CoinMarketCap fetching as cmcwebClient is no longer available
 
     public double getBitcoinPriceFromCoinBase() {
         CoinbasePriceResponse response = coinbaseWebClient.get().retrieve().bodyToMono(CoinbasePriceResponse.class).block();
@@ -69,8 +59,7 @@ public class FetchCrypto {
         return new double[]{
                 getBitcoinPriceFromCoinBase(),
                 getBitCoinPriceFromKraken(),
-                getBitCoinPriceFromBitstamp(),
-                getBitcoinPriceFromCoinMarketCap()
+                getBitCoinPriceFromBitstamp()
         };
     }
 }
