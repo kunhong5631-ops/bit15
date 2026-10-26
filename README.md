@@ -95,19 +95,20 @@ docker logs --tail 200 bit15-fade           # last 200 lines
 
 #### Log files, trades and stats
 
-Every container writes to `./logs/` on the host. The files are named after the container (`BOT_NAME`), and they're kept when a container is rebuilt:
+Every container writes to its own folder, `./logs/<container>/` on the host (named by `BOT_NAME`). The files are kept when a container is rebuilt:
 
 | File                        | Contents                                                                                     |
 | --------------------------- | -------------------------------------------------------------------------------------------- |
-| `<container>.log`           | Full console log. Rolls at 20MB and daily, keeps 30 days.                                    |
+| `<container>.log`           | Full console log. Rolls at 20MB and daily into `archive/` (gzipped), keeps 30 days.          |
 | `<container>-trades.csv`    | One row per buy, sell and settlement: `time,strategy,ticker,side,action,contracts,price,cash,fee,pnl,note` |
 | `<container>-stats.txt`     | Totals per strategy, all-time and today (ET): buys, contracts, bought/sold/settled value, P&L, fees, net, win rate |
 
 Stats are rebuilt from the CSV on startup. A position held to settlement is booked at $1 or $0 once Kalshi publishes the market result, usually within a minute of close. Dry-run trades are tracked as `Strat4 (dry run)` / `Strat5 (dry run)`, apart from real money.
 
 ```bash
-cat logs/bit15-twap-stats.txt
-tail -f logs/bit15-fade.log
+cat logs/bit15-twap/bit15-twap-stats.txt
+tail -f logs/bit15-fade/bit15-fade.log
+ls logs/bit15-fade/archive/
 ```
 
 #### Redeploy one container

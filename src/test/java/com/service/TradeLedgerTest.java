@@ -37,7 +37,7 @@ class TradeLedgerTest {
         ledger.buy("Strat3", TICKER, "yes", 10, d("0.30"), d("0.15"), "");
         ledger.sell("Strat3", TICKER, "yes", 10, d("0.40"), d("0.30"), d("0.17"), "take profit");
 
-        List<String> rows = Files.readAllLines(dir.resolve("bot-trades.csv"));
+        List<String> rows = Files.readAllLines(dir.resolve("bot").resolve("bot-trades.csv"));
         assertEquals(TradeLedger.HEADER, rows.get(0));
         assertEquals(3, rows.size());
         assertTrue(rows.get(1).contains(",Strat3," + TICKER + ",yes,buy,10,0.3,-3,0.15,,"));
@@ -49,7 +49,7 @@ class TradeLedgerTest {
         assertEquals(0, d("1").compareTo(s.pnl));
         assertEquals(0, d("0.32").compareTo(s.fees));
         assertEquals(1, s.wins);
-        String statsText = Files.readString(dir.resolve("bot-stats.txt"));
+        String statsText = Files.readString(dir.resolve("bot").resolve("bot-stats.txt"));
         assertTrue(statsText.contains("Strat3"), statsText);
         assertTrue(statsText.contains("net $    +0.68"), statsText);
 
@@ -58,6 +58,18 @@ class TradeLedgerTest {
         assertEquals(10, r.contractsBought);
         assertEquals(0, d("1").compareTo(r.pnl));
         assertEquals(0, d("0.32").compareTo(r.fees));
+    }
+
+    @Test
+    void movesATradesFileFromTheOldFlatLayout() throws Exception {
+        Files.writeString(dir.resolve("bot-trades.csv"), TradeLedger.HEADER + "\n"
+                + "2026-10-25T15:30:53-04:00,Strat3," + TICKER + ",no,buy,3,0.3,-0.9,0.04,,\"\"\n");
+
+        TradeLedger ledger = new TradeLedger(mock(KalshiService.class), dir.toString(), "bot");
+
+        assertFalse(Files.exists(dir.resolve("bot-trades.csv")));
+        assertTrue(Files.exists(dir.resolve("bot").resolve("bot-trades.csv")));
+        assertEquals(3, stats(ledger, "Strat3").contractsBought);
     }
 
     @Test

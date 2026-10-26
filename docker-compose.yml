@@ -37,7 +37,7 @@ x-bit15: &bit15
     dockerfile: Dockerfile
   volumes:
     - ${KAL_CREDENTIALS_DIR}:/app/keys:ro
-    # Log file, trades CSV and stats per container: ./logs/<container>.log, -trades.csv, -stats.txt
+    # One folder per container: ./logs/<container>/ (log, archive/, trades CSV, stats)
     - ./logs:/app/logs
 
 x-prod-env: &prod-env

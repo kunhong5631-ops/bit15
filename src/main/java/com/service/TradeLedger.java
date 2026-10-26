@@ -27,7 +27,7 @@ import java.util.TreeMap;
 /**
  * Records every fill the strategies make and keeps running statistics per strategy.
  *
- * Files (in ledger.dir, mounted to ./logs by docker-compose):
+ * Files (in ledger.dir/<bot.name>/, ledger.dir is mounted to ./logs by docker-compose):
  *   <bot.name>-trades.csv  one row per buy, sell or settlement — append-only, open it in Excel
  *   <bot.name>-stats.txt   per-strategy totals (all time and today, ET), rewritten after every row
  *
@@ -106,9 +106,24 @@ public class TradeLedger {
                        @Value("${bot.name:bit15}") String bot) {
         this.kalshiService = kalshiService;
         this.bot = bot;
-        this.tradesFile = Path.of(dir, bot + "-trades.csv");
-        this.statsFile = Path.of(dir, bot + "-stats.txt");
+        this.tradesFile = Path.of(dir, bot, bot + "-trades.csv");
+        this.statsFile = Path.of(dir, bot, bot + "-stats.txt");
+        moveFromFlatLayout(Path.of(dir, bot + "-trades.csv"), tradesFile);
         loadExisting();
+    }
+
+    /** Older builds wrote logs/<bot>-trades.csv; move it into logs/<bot>/ so its history isn't lost. */
+    private static void moveFromFlatLayout(Path old, Path current) {
+        if (Files.notExists(old) || Files.exists(current)) {
+            return;
+        }
+        try {
+            Files.createDirectories(current.getParent());
+            Files.move(old, current);
+            log.info("Ledger — moved {} to {}", old, current);
+        } catch (IOException e) {
+            log.warn("Ledger — could not move {} to {}: {}", old, current, e.toString());
+        }
     }
 
     // ─── Recording ────────────────────────────────────────────────────────────
