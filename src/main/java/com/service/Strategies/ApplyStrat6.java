@@ -1,0 +1,579 @@
+package com.service;
+
+import com.model.kalshi.CreateOrderV2Response;
+import com.model.kalshi.KalshiOrderBook;
+import com.model.kalshi.Market;
+import com.model.kalshi.Order;
+import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.context.annotation.Profile;
+import org.springframework.stereotype.Service;
+import org.springframework.web.reactive.function.client.WebClientResponseException;
+import reactor.core.Disposable;
+import reactor.core.publisher.Flux;
+import reactor.core.scheduler.Scheduler;
+import reactor.core.scheduler.Schedulers;
+
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.Duration;
+import java.time.OffsetDateTime;
+
+/**
+ * "Favorite maker" on the BTC 15-minute markets: buy the favorite as a maker when it already has
+ * an edge, and sell it as a maker for a small profit.
+ *
+ * Why: on Kalshi, makers lose far less than takers; favorites (~70c and up) are slightly
+ * underpriced while longshots are overpriced (the favorite-longshot bias, steepest in crypto);
+ * and traders overbet YES. So this only buys the favorite side, only with post-only orders
+ * (no taker fee, earns the spread instead of paying it), and asks YES for extra edge.
+ *
+ * Entry: between entryStartSecondsLeft and entryStopSecondsLeft before close, for the side whose
+ * ask is within [minPrice, maxPrice] and whose spread is at most maxSpread, quote one cent above
+ * its best bid (never at or through the ask). Only if fair value P(side) from BRTI vs the strike
+ * (as in Strat5), minus that price and the maker fee, is at least minEdge (+ yesExtraEdge for YES),
+ * rest a post-only buy there. Cancel it if the edge goes away, after entryTimeoutSeconds, or once
+ * entries stop; if nothing filled, re-quote after requoteCooldownSeconds.
+ *
+ * Exit: rest a post-only sell at entry + takeProfit. If fair value falls to entry - stopLoss,
+ * cancel it and sell at the bid as a taker. With exitBySecondsLeft to go: holdToSettlement=true
+ * leaves the sell resting and holds the rest to expiry (a favorite is worth more than its price);
+ * false sells it at the bid instead.
+ *
+ * One position per market. dryRun=true (default) simulates fills from the book: our bid fills
+ * once the ask trades down to it, our sell once the bid reaches it.
+ */
+@Slf4j
+@Service
+@Profile("fifteen-min")
+@ConditionalOnProperty(name = "strat6.enabled", havingValue = "true")
+@RequiredArgsConstructor
+public class ApplyStrat6 {
+    private static final String TIMER_TICK = "";
+    private static final long ORDER_POLL_MS = 1_000;
+    private static final BigDecimal CENT = new BigDecimal("0.01");
+
+    private final FifteenMinMarketTracker marketTracker;
+    private final KalshiOrderBookStream bookStream;
+    private final BrtiIndexStream brti;
+    private final OrderExecutor orderExecutor;
+    private final KalshiService kalshiService;
+    private final TradeLedger ledger;
+    // ─── Config ───────────────────────────────────────────────────────────────
+    @Value("${strat6.dryRun}")
+    private boolean dryRun;
+    @Value("${strat6.entryStartSecondsLeft}")
+    private long entryStartSecondsLeft;
+    @Value("${strat6.entryStopSecondsLeft}")
+    private long entryStopSecondsLeft;
+    @Value("${strat6.minPrice}")
+    private double minPrice;
+    @Value("${strat6.maxPrice}")
+    private double maxPrice;
+    @Value("${strat6.maxSpread}")
+    private double maxSpread;
+    @Value("${strat6.minEdge}")
+    private double minEdge;
+    @Value("${strat6.yesExtraEdge}")
+    private double yesExtraEdge;
+    @Value("${strat6.makerFeeRate}")
+    private double makerFeeRate;
+    @Value("${strat6.entryTimeoutSeconds}")
+    private long entryTimeoutSeconds;
+    @Value("${strat6.requoteCooldownSeconds}")
+    private long requoteCooldownSeconds;
+    @Value("${strat6.takeProfit}")
+    private double takeProfit;
+    @Value("${strat6.stopLoss}")
+    private double stopLoss;
+    @Value("${strat6.stopSlippage}")
+    private double stopSlippage;
+    @Value("${strat6.exitBySecondsLeft}")
+    private long exitBySecondsLeft;
+    @Value("${strat6.holdToSettlement}")
+    private boolean holdToSettlement;
+    @Value("${strat6.volWindowSeconds}")
+    private long volWindowSeconds;
+    @Value("${strat6.minVolReturns}")
+    private int minVolReturns;
+    @Value("${strat6.volMultiplier}")
+    private double volMultiplier;
+    @Value("${strat6.dollarsPerTrade}")
+    private double dollarsPerTrade;
+    // ─── State (guarded by "this") ────────────────────────────────────────────
+    private Market market;
+    private String ticker;
+    private OffsetDateTime closeTime;
+    /** A position was opened this market — no more entries. */
+    private boolean doneThisMarket;
+    private long cooldownUntilMillis;
+    /** Resting maker buy, or null. */
+    private Entry entry;
+    /** Contracts held and being exited, or null. */
+    private Position position;
+    private Scheduler strategyThread;
+    private Disposable subscription;
+
+    private static final class Entry {
+        final String ticker;
+        final String side;
+        final BigDecimal price;
+        final int count;
+        final long placedAtMillis;
+        /** Live only: the resting order, and how many of its fills / fees are already booked. */
+        String orderId;
+        int filled;
+        BigDecimal feesBooked = BigDecimal.ZERO;
+        long lastPollMillis;
+
+        Entry(String ticker, String side, BigDecimal price, int count) {
+            this.ticker = ticker;
+            this.side = side;
+            this.price = price;
+            this.count = count;
+            this.placedAtMillis = System.currentTimeMillis();
+            this.lastPollMillis = placedAtMillis;
+        }
+    }
+
+    private static final class Position {
+        final String ticker;
+        final String side;
+        final BigDecimal entryPrice;
+        final BigDecimal target;
+        int remaining;
+        /** Live only: the resting maker sell, or null, and how many of its fills / fees are booked. */
+        String exitOrderId;
+        long exitPlacedMillis;
+        int makerSold;
+        BigDecimal makerFeesBooked = BigDecimal.ZERO;
+        long lastPollMillis;
+        long lastExitAttemptMillis;
+        boolean holdLogged;
+        double realizedPnl;
+
+        Position(String ticker, String side, BigDecimal entryPrice, int contracts, BigDecimal target) {
+            this.ticker = ticker;
+            this.side = side;
+            this.entryPrice = entryPrice;
+            this.remaining = contracts;
+            this.target = target;
+        }
+    }
+
+    @PostConstruct
+    public void start() {
+        log.info("ApplyStrat6 (favorite maker) {} | favorite ask {}-{} | edge >= {} (+{} for YES) after {} maker fee | "
+                        + "entries {}s -> {}s before close | exit +{} as maker, stop at fair <= entry - {} | {} | ${}/trade",
+                dryRun ? "DRY RUN — no orders" : "LIVE", minPrice, maxPrice, minEdge, yesExtraEdge, makerFeeRate,
+                entryStartSecondsLeft, entryStopSecondsLeft, takeProfit, stopLoss,
+                holdToSettlement ? "else hold to settlement" : "else sell " + exitBySecondsLeft + "s before close",
+                dollarsPerTrade);
+        strategyThread = Schedulers.newBoundedElastic(1, Integer.MAX_VALUE, "strat6");
+        subscription = Flux.merge(
+                        bookStream.updates(),
+                        brti.updates().map(t -> TIMER_TICK),
+                        Flux.interval(Duration.ofSeconds(1)).map(t -> TIMER_TICK))
+                .onBackpressureLatest()
+                .publishOn(strategyThread, 1)
+                .subscribe(s -> evaluate(), e -> log.error("Strat6 subscription died", e));
+    }
+
+    @PreDestroy
+    public void stop() {
+        subscription.dispose();
+        strategyThread.dispose();
+    }
+
+    // ─── Signals ──────────────────────────────────────────────────────────────
+
+    synchronized void evaluate() {
+        Market current = marketTracker.current();
+        if (current == null || current.getFloor_strike() == null) {
+            return;
+        }
+        if (!current.getTicker().equals(ticker)) {
+            onNewMarket(current);
+        }
+        KalshiOrderBook book = bookStream.getBook(ticker);
+        if (book == null) {
+            return;
+        }
+        long secondsLeft = (closeTime.toInstant().toEpochMilli() - System.currentTimeMillis()) / 1000;
+        if (entry != null) {
+            manageEntry(book, secondsLeft);
+            return;
+        }
+        if (position != null) {
+            manageExit(book, secondsLeft);
+            return;
+        }
+        if (doneThisMarket || secondsLeft > entryStartSecondsLeft || secondsLeft < entryStopSecondsLeft
+                || System.currentTimeMillis() < cooldownUntilMillis) {
+            return;
+        }
+        Double fairYes = fairProbYes(secondsLeft);
+        if (fairYes == null) {
+            return;
+        }
+        if (!tryQuote(book, "yes", fairYes)) {
+            tryQuote(book, "no", 1 - fairYes);
+        }
+    }
+
+    /** P(YES) from BRTI vs strike with the remaining time, or null without enough history. */
+    private Double fairProbYes(long secondsLeft) {
+        BrtiIndexStream.Tick spot = brti.latest();
+        Double sigmaLog = brti.sigmaLogPerSecond(volWindowSeconds, minVolReturns);
+        if (spot == null || sigmaLog == null) {
+            return null;
+        }
+        double sigma = spot.value() * sigmaLog * volMultiplier;
+        return TwapSettlementModel.probYesBeforeFinalMinute(spot.value(), market.getFloor_strike(), sigma,
+                secondsLeft - TwapSettlementModel.WINDOW_TICKS);
+    }
+
+    private double fairProb(String side, long secondsLeft) {
+        Double fairYes = fairProbYes(secondsLeft);
+        return fairYes == null ? Double.NaN : side.equals("yes") ? fairYes : 1 - fairYes;
+    }
+
+    /** Edge of buying at `price` as a maker: fair value - price - maker fee. */
+    private double edge(double fair, BigDecimal price) {
+        return fair - price.doubleValue() - TwapSettlementModel.takerFee(price.doubleValue(), makerFeeRate);
+    }
+
+    private double requiredEdge(String side) {
+        // Traders overbet YES, so YES favorites need more edge than NO favorites
+        return minEdge + (side.equals("yes") ? yesExtraEdge : 0);
+    }
+
+    // ─── Entry ────────────────────────────────────────────────────────────────
+
+    /** Quotes a maker buy on `side` if it's the favorite and has the edge; true if an order went out. */
+    private boolean tryQuote(KalshiOrderBook book, String side, double fair) {
+        BigDecimal bid = book.bestBid(side);
+        BigDecimal ask = book.bestAsk(side);
+        if (bid == null || ask == null || ask.subtract(bid).doubleValue() > maxSpread
+                || ask.doubleValue() < minPrice || ask.doubleValue() > maxPrice) {
+            return false;
+        }
+        // One cent above the best bid, but never at the ask (post-only would be rejected)
+        BigDecimal price = bid.add(CENT).min(ask.subtract(CENT)).max(bid).setScale(2, RoundingMode.DOWN);
+        double edge = edge(fair, price);
+        if (edge < requiredEdge(side)) {
+            log.debug("Strat6 — {} favorite {}/{} but edge {} < {} (fair {})", side, bid, ask,
+                    String.format("%.3f", edge), requiredEdge(side), String.format("%.3f", fair));
+            return false;
+        }
+        int count = (int) Math.floor(dollarsPerTrade / price.doubleValue());
+        if (count < 1) {
+            return false;
+        }
+        log.info("Strat6 — EDGE {} | fair {} vs bid {}/ask {} | quoting buy x{} @ {} (edge {})", side.toUpperCase(),
+                String.format("%.3f", fair), bid, ask, count, price, String.format("%.3f", edge));
+        Entry e = new Entry(ticker, side, price, count);
+        if (!dryRun) {
+            try {
+                CreateOrderV2Response response = orderExecutor.submitMaker(ticker, side, "buy", count, price);
+                e.orderId = response == null ? null : response.getOrderId();
+            } catch (Exception ex) {
+                // e.g. post-only rejected because the ask moved onto our price
+                log.warn("Strat6 — maker buy not placed ({}), re-quoting in {}s", ex.getMessage(), requoteCooldownSeconds);
+                cooldownUntilMillis = System.currentTimeMillis() + requoteCooldownSeconds * 1000;
+                return true;
+            }
+            if (e.orderId == null) {
+                log.warn("Strat6 — maker buy returned no order id, re-quoting in {}s", requoteCooldownSeconds);
+                cooldownUntilMillis = System.currentTimeMillis() + requoteCooldownSeconds * 1000;
+                return true;
+            }
+        }
+        entry = e;
+        return true;
+    }
+
+    private void manageEntry(KalshiOrderBook book, long secondsLeft) {
+        boolean resting = true;
+        if (dryRun) {
+            BigDecimal ask = book.bestAsk(entry.side);
+            if (ask != null && ask.compareTo(entry.price) <= 0) {
+                bookEntryFill(entry.count - entry.filled, BigDecimal.ZERO);
+            }
+        } else if (System.currentTimeMillis() - entry.lastPollMillis >= ORDER_POLL_MS) {
+            entry.lastPollMillis = System.currentTimeMillis();
+            resting = syncEntry();
+        }
+        if (entry.filled >= entry.count || !resting) {
+            finishEntry("filled " + entry.filled + "/" + entry.count);
+            return;
+        }
+        String cancelWhy = null;
+        double edge = edge(fairProb(entry.side, secondsLeft), entry.price);
+        if (secondsLeft < entryStopSecondsLeft) {
+            cancelWhy = "entry window over";
+        } else if (System.currentTimeMillis() - entry.placedAtMillis >= entryTimeoutSeconds * 1000) {
+            cancelWhy = "not filled in " + entryTimeoutSeconds + "s";
+        } else if (!(edge >= requiredEdge(entry.side))) {
+            cancelWhy = "edge gone (" + String.format("%.3f", edge) + ")";
+        }
+        if (cancelWhy != null) {
+            cancelEntry();
+            finishEntry(cancelWhy);
+        }
+    }
+
+    /** Live: reads the resting buy and books new fills. Returns whether it's still resting. */
+    private boolean syncEntry() {
+        Order order = readOrder(entry.orderId, entry.placedAtMillis);
+        if (order == null) {
+            return true;
+        }
+        int filledTotal = (int) Math.round(Double.parseDouble(order.getFillCountFp()));
+        BigDecimal feesTotal = order.getMakerFeesDollars() == null ? BigDecimal.ZERO : new BigDecimal(order.getMakerFeesDollars());
+        if (filledTotal > entry.filled) {
+            bookEntryFill(filledTotal - entry.filled, feesTotal.subtract(entry.feesBooked));
+            entry.feesBooked = feesTotal;
+        }
+        return "resting".equals(order.getStatus());
+    }
+
+    private void bookEntryFill(int contracts, BigDecimal fee) {
+        entry.filled += contracts;
+        ledger.buy(strategyName(), entry.ticker, entry.side, contracts, entry.price, fee, "maker buy");
+        log.info("Strat6 — {}BOUGHT {} {} x{} @ {} as maker | {}/{} filled", dryRun ? "DRY RUN " : "",
+                entry.side.toUpperCase(), entry.ticker, contracts, entry.price, entry.filled, entry.count);
+    }
+
+    /** Live: cancels the resting buy, then counts any fills that raced the cancel. */
+    private void cancelEntry() {
+        if (dryRun || entry.orderId == null) {
+            return;
+        }
+        try {
+            kalshiService.cancelOrder(entry.orderId, entry.ticker);
+        } catch (Exception e) {
+            log.warn("Strat6 — cancel of maker buy {} failed: {}", entry.orderId, e.getMessage());
+        }
+        syncEntry();
+    }
+
+    /** The buy is done (filled, canceled or gone): open the position from whatever filled. */
+    private void finishEntry(String why) {
+        Entry e = entry;
+        entry = null;
+        if (e.filled == 0) {
+            log.info("Strat6 — maker buy {} x{} @ {} canceled with no fill ({})", e.side, e.count, e.price, why);
+            cooldownUntilMillis = System.currentTimeMillis() + requoteCooldownSeconds * 1000;
+            return;
+        }
+        doneThisMarket = true;
+        BigDecimal target = e.price.add(BigDecimal.valueOf(takeProfit)).min(new BigDecimal("0.99"))
+                .setScale(2, RoundingMode.HALF_UP);
+        position = new Position(e.ticker, e.side, e.price, e.filled, target);
+        log.info("Strat6 — holding {} {} x{} @ {} ({}) | exit target {}", e.side.toUpperCase(), e.ticker, e.filled,
+                e.price, why, target);
+        if (!dryRun) {
+            placeMakerExit();
+        }
+    }
+
+    // ─── Exit ─────────────────────────────────────────────────────────────────
+
+    private void placeMakerExit() {
+        position.lastExitAttemptMillis = System.currentTimeMillis();
+        try {
+            CreateOrderV2Response exit = orderExecutor.submitMaker(position.ticker, position.side, "sell",
+                    position.remaining, position.target);
+            position.exitOrderId = exit == null ? null : exit.getOrderId();
+            position.exitPlacedMillis = System.currentTimeMillis();
+            position.lastPollMillis = position.exitPlacedMillis; // first status check a second later
+            position.makerSold = 0;
+            position.makerFeesBooked = BigDecimal.ZERO;
+            log.info("Strat6 — maker exit resting: sell {} x{} @ {} | order {}", position.side.toUpperCase(),
+                    position.remaining, position.target, position.exitOrderId);
+        } catch (Exception e) {
+            // e.g. post-only rejected because the bid already reached the target: sell as taker in manageExit()
+            log.warn("Strat6 — maker exit not placed ({})", e.getMessage());
+        }
+    }
+
+    private void manageExit(KalshiOrderBook book, long secondsLeft) {
+        BigDecimal bid = book.bestBid(position.side);
+        if (dryRun) {
+            if (bid != null && bid.compareTo(position.target) >= 0) {
+                close(position.target, position.remaining, "take profit, maker exit filled (simulated)", BigDecimal.ZERO);
+                return;
+            }
+        } else if (position.exitOrderId != null) {
+            if (System.currentTimeMillis() - position.lastPollMillis >= ORDER_POLL_MS) {
+                position.lastPollMillis = System.currentTimeMillis();
+                syncMakerExit();
+                if (position == null) {
+                    return;
+                }
+            }
+        } else if (bid != null && bid.compareTo(position.target) >= 0) {
+            takerExit(bid, "take profit, taker exit at target");
+            return;
+        } else if (System.currentTimeMillis() - position.lastExitAttemptMillis >= 5_000) {
+            placeMakerExit();
+        }
+        // In the final minute the pre-final-minute fair value no longer applies; the stop only runs before it
+        if (secondsLeft > TwapSettlementModel.WINDOW_TICKS) {
+            double fair = fairProb(position.side, secondsLeft);
+            if (fair <= position.entryPrice.doubleValue() - stopLoss) {
+                stopOut(bid, secondsLeft, "fair value fell to " + String.format("%.3f", fair));
+                return;
+            }
+        }
+        if (secondsLeft <= exitBySecondsLeft) {
+            if (holdToSettlement) {
+                if (!position.holdLogged) {
+                    position.holdLogged = true;
+                    log.info("Strat6 — {}s to close, holding {} x{} {} to settlement (exit stays resting)",
+                            secondsLeft, position.ticker, position.remaining, position.side);
+                }
+            } else {
+                stopOut(bid, secondsLeft, secondsLeft + "s to close");
+            }
+        }
+    }
+
+    /** Sells everything left at the bid (minus stopSlippage), cancelling the maker exit first. */
+    private void stopOut(BigDecimal bid, long secondsLeft, String why) {
+        if (bid == null || secondsLeft < 5) {
+            return; // no buyers, or too late to get an order in; retried next tick / settles on its own
+        }
+        if (dryRun) {
+            close(bid, position.remaining, "stop (" + why + "), sold at bid (simulated)", BigDecimal.ZERO);
+            return;
+        }
+        if (position.exitOrderId != null) {
+            try {
+                kalshiService.cancelOrder(position.exitOrderId, position.ticker);
+            } catch (Exception e) {
+                log.warn("Strat6 — cancel of maker exit {} failed: {}", position.exitOrderId, e.getMessage());
+            }
+            syncMakerExit(); // count fills that raced the cancel before selling the rest
+            if (position == null) {
+                return;
+            }
+            position.exitOrderId = null;
+        }
+        BigDecimal limit = bid.subtract(BigDecimal.valueOf(stopSlippage)).max(CENT);
+        takerExit(limit, "stop (" + why + ")");
+    }
+
+    /**
+     * Reads the maker exit and books fills not yet counted (fill_count is the running total).
+     * Clears exitOrderId once nothing is resting.
+     */
+    private void syncMakerExit() {
+        Order order = readOrder(position.exitOrderId, position.exitPlacedMillis);
+        if (order == null) {
+            return;
+        }
+        int filledTotal = (int) Math.round(Double.parseDouble(order.getFillCountFp()));
+        BigDecimal feesTotal = order.getMakerFeesDollars() == null ? BigDecimal.ZERO : new BigDecimal(order.getMakerFeesDollars());
+        boolean stillResting = "resting".equals(order.getStatus());
+        int newlySold = filledTotal - position.makerSold;
+        if (newlySold > 0) {
+            BigDecimal fee = feesTotal.subtract(position.makerFeesBooked);
+            position.makerSold = filledTotal;
+            position.makerFeesBooked = feesTotal;
+            close(position.target, newlySold, "take profit, maker exit filled", fee);
+        }
+        if (position != null && !stillResting) {
+            position.exitOrderId = null;
+        }
+    }
+
+    private void takerExit(BigDecimal limit, String why) {
+        CreateOrderV2Response response;
+        try {
+            response = orderExecutor.submit(position.ticker, position.side, "sell", position.remaining, limit,
+                    OrderExecutor.IMMEDIATE_OR_CANCEL);
+        } catch (Exception e) {
+            log.error("Strat6 — exit SELL {} x{} @ {} failed, will retry", position.side, position.remaining, limit, e);
+            return;
+        }
+        int filled = response == null || response.getFillCount() == null
+                ? 0 : (int) Math.floor(Double.parseDouble(response.getFillCount()));
+        if (filled == 0) {
+            log.info("Strat6 — exit SELL {} x{} @ >= {} got no fill, retrying", position.side, position.remaining, limit);
+            return;
+        }
+        BigDecimal fill = OrderExecutor.fillPrice(position.side, response);
+        close(fill == null ? limit : fill, filled, why, TradeLedger.fee(response, filled));
+    }
+
+    /** Books `contracts` sold at `price`; finishes the trade when nothing is left. */
+    private void close(BigDecimal price, int contracts, String why, BigDecimal fee) {
+        ledger.sell(strategyName(), position.ticker, position.side, contracts, price, position.entryPrice, fee, why);
+        double pnl = price.subtract(position.entryPrice).doubleValue() * contracts;
+        position.realizedPnl += pnl;
+        position.remaining -= contracts;
+        log.info("Strat6 — {}SOLD {} {} x{} @ {} ({}) | entry {} | P&L ${} before fees{}", dryRun ? "DRY RUN " : "",
+                position.side.toUpperCase(), position.ticker, contracts, price, why, position.entryPrice,
+                String.format("%+.2f", pnl), position.remaining > 0 ? " | " + position.remaining + " left" : "");
+        if (position.remaining <= 0) {
+            log.info("Strat6 — TRADE DONE {} | total P&L ${} before fees", position.ticker,
+                    String.format("%+.2f", position.realizedPnl));
+            position = null;
+        }
+    }
+
+    /** An order by id, or null if it can't be read right now (a just-placed order can 404 briefly). */
+    private Order readOrder(String orderId, long placedMillis) {
+        try {
+            return kalshiService.getEventOrder(orderId);
+        } catch (WebClientResponseException.NotFound e) {
+            if (System.currentTimeMillis() - placedMillis >= 10_000) {
+                log.warn("Strat6 — order {} still not found 10s after placing it", orderId);
+            }
+            return null;
+        } catch (Exception e) {
+            log.warn("Strat6 — could not read order {}: {}", orderId, e.toString());
+            return null;
+        }
+    }
+
+    // ─── Market roll ──────────────────────────────────────────────────────────
+
+    private String strategyName() {
+        return dryRun ? "Strat6 (dry run)" : "Strat6";
+    }
+
+    private void onNewMarket(Market next) {
+        if (entry != null) {
+            cancelEntry();
+            Entry e = entry;
+            entry = null;
+            if (e.filled > 0) {
+                position = new Position(e.ticker, e.side, e.price, e.filled, e.price);
+            }
+        }
+        if (position != null) {
+            if (!dryRun && position.exitOrderId != null) {
+                syncMakerExit(); // last fills before close
+            }
+            if (position != null) {
+                log.info("Strat6 — market rolled with {} x{} {} still held, settles on its own",
+                        position.ticker, position.remaining, position.side);
+                ledger.holdToSettlement(strategyName(), position.ticker, position.side, position.remaining,
+                        position.entryPrice, closeTime);
+                position = null;
+            }
+        }
+        market = next;
+        ticker = next.getTicker();
+        closeTime = next.getClose_time();
+        doneThisMarket = false;
+        cooldownUntilMillis = 0;
+    }
+}

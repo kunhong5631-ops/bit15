@@ -109,4 +109,33 @@ class ApplyStrat3Test {
         assertEquals(4, ReflectionTestUtils.getField(position(), "remaining"));
         verify(orderExecutor, times(1)).submit(any(), any(), eq("buy"), anyInt(), any(), any());
     }
+
+    @Test
+    void takeProfitSweepsDownToEntryThenSellsTheLeftoverRightAway() {
+        ReflectionTestUtils.setField(strat, "dollarsToSpend", 0.9); // 3 contracts
+        ReflectionTestUtils.setField(strat, "takeProfit", d("0.02"));
+        book = new KalshiOrderBook("KXBTC15M-TEST");
+        book.setLevel("yes", d("0.70"), d("5")); // NO ask 0.30
+        when(orderExecutor.submit(any(), eq("no"), eq("buy"), eq(3), any(), any())).thenReturn(filled(3, "0.7000"));
+        signal();
+
+        // NO bids: only 2 at 0.32 (target 0.30 + 0.02), so the take profit fills 2 of 3
+        book = new KalshiOrderBook("KXBTC15M-TEST");
+        book.setLevel("no", d("0.32"), d("2"));
+        book.setLevel("yes", d("0.66"), d("5"));
+        when(orderExecutor.submit(any(), eq("no"), eq("sell"), eq(3), any(), any())).thenReturn(filled(2, "0.6800"));
+        ReflectionTestUtils.invokeMethod(strat, "onSignalForBook", book, 13.0);
+        // limit at the 0.30 entry, not the 0.32 bid, so every level down to break-even is swept
+        verify(orderExecutor).submit("KXBTC15M-TEST", "no", "sell", 3, d("0.3000"), OrderExecutor.IMMEDIATE_OR_CANCEL);
+        assertEquals(1, ReflectionTestUtils.getField(position(), "remaining"));
+
+        // the next signal sells the leftover at the bid, though 0.29 is below the target
+        book = new KalshiOrderBook("KXBTC15M-TEST");
+        book.setLevel("no", d("0.29"), d("5"));
+        book.setLevel("yes", d("0.66"), d("5"));
+        when(orderExecutor.submit(any(), eq("no"), eq("sell"), eq(1), any(), any())).thenReturn(filled(1, "0.7100"));
+        ReflectionTestUtils.invokeMethod(strat, "onSignalForBook", book, 12.9);
+        verify(orderExecutor).submit("KXBTC15M-TEST", "no", "sell", 1, d("0.29"), OrderExecutor.IMMEDIATE_OR_CANCEL);
+        assertNull(position());
+    }
 }

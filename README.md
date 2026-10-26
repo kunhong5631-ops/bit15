@@ -9,6 +9,7 @@ A Spring Boot bot that trades Kalshi's Bitcoin prediction markets: the **15-minu
 | `ApplyStrat` (yolo)         | `fifteen-min` | 15-min | Between `yoloWindowStartSecondsLeft` and `yoloWindowEndSecondsLeft` before close (default 80s → 15s), if BTC is still within `yoloPriceRange` of the baseline and one side pays more than `yoloMultiplier`x, buy that side. Uses the live WebSocket order book.                                                                        |
 | `ApplyStrat2`               | `one-hour`    | Hourly | At the start of each hour, buys YES on the lowest strike priced at `targetPrice` (1¢) and NO on the highest strike priced at `targetPrice`, splitting `maxSpendPerHour` evenly between them, and holds both to settlement. |
 | `ApplyStrat3` (early scalp) | `fifteen-min` | 15-min | In the first minutes of a market, buys whichever side drops to `buyThreshold` or below, then takes profit with a target that shrinks every minute, and force-sells before close. Uses the live WebSocket order book. |
+| `ApplyStrat6` (favorite maker) | `fifteen-min` | 15-min | Between `entryStartSecondsLeft` and `entryStopSecondsLeft` (default 720s → 180s), finds the favorite (ask between `minPrice` and `maxPrice`, 70¢–92¢). If BRTI fair value beats our bid by `minEdge` after the maker fee (YES needs `yesExtraEdge` more), rests a post-only buy 1¢ above the best bid. Then rests a post-only sell at entry + `takeProfit`, stops out if fair value falls `stopLoss` below entry, and otherwise holds to settlement. Makers lose far less than takers on Kalshi, favorites are slightly underpriced, and YES is overbet. Dry run by default. |
 
 `ApplyStrat` gets the BTC price through `BtcPriceHub`: BRTI ticks pushed by the local scraper to `ws://host:port/ws/btc-price` (or `POST /api/btc-price`) are primary; if none arrive for `btcPrice.brtiFreshSeconds`, it falls back to the median of live Coinbase, Kraken and Bitstamp trades. `ApplyStrat2` and `ApplyStrat3` only need Kalshi.
 
@@ -57,8 +58,9 @@ Every container belongs to a Compose profile, so nothing starts unless you name 
 | `prod-strat3`   | `bit15-strat3` (Strat3 only)                                   | Real  |
 | `prod-twap`     | `bit15-twap` (Strat4)                                          | Real  |
 | `prod-fade`     | `bit15-fade` (Strat5)                                          | Real  |
+| `prod-favorite` | `bit15-favorite` (Strat6)                                      | Dry run until `STRAT6_DRYRUN: "false"` |
 | `scraper-prod`  | `brti-scraper-prod` on its own                                 | —     |
-| `demo-15min`    | `bit15-demo`, `bit15-demo-yolo`, `bit15-demo-twap`, `bit15-demo-fade` + `brti-scraper` | Paper |
+| `demo-15min`    | `bit15-demo`, `bit15-demo-yolo`, `bit15-demo-twap`, `bit15-demo-fade`, `bit15-demo-favorite` + `brti-scraper` | Paper |
 | `demo-1hour`    | `bit15-demo-1hour`                                             | Paper |
 | `scraper-test`  | `brti-scraper` on its own                                      | —     |
 
@@ -133,6 +135,7 @@ Always pass `--profile` to `down`. Without it, Compose doesn't see the services 
 | `bit15-twap`   | 8088 | `bit15-demo-yolo`  | 8085 |
 | `bit15-fade`   | 8089 | `bit15-demo-twap`  | 8086 |
 | `bit15-strat3` | 8090 | `bit15-demo-fade`  | 8087 |
+| `bit15-favorite` | 8091 | `bit15-demo-favorite` | 8092 |
 
 ### Locally
 

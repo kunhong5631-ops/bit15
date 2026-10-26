@@ -99,6 +99,8 @@ public class ApplyStrat3 {
         BigDecimal unfilledAtBid;
         long unfilledAtMillis;
         boolean warnedNoBids;
+        /** Take profit triggered: sell whatever is left at the bid on every signal until flat. */
+        boolean takingProfit;
 
         Position(String ticker, String side, double entryMinutesLeft, int targetContracts) {
             this.ticker = ticker;
@@ -307,7 +309,9 @@ public class ApplyStrat3 {
         }
         BigDecimal profit = bid.subtract(position.entryPrice);
         BigDecimal limit;
+        String note;
         if (minutesLeft <= forceExitMinutesLeft) {
+            note = "force exit";
             // Limit at the lowest bid sweeps every level (fills happen at each bid's own price),
             // so this sells as much as the book can absorb right now. Markets can quote below
             // a cent near 0/1, so a fixed floor like 0.01 could sit above every bid.
@@ -315,15 +319,25 @@ public class ApplyStrat3 {
             log.warn("Strat3 — FORCE EXIT {} {} x{} with {} min left | bids {} down to {} (entry {}, {} each at best)",
                     position.side, position.ticker, position.remaining, String.format("%.2f", minutesLeft),
                     bid, limit, position.entryPrice, profit);
+        } else if (position.takingProfit) {
+            // Take profit already started: sell the leftover now instead of waiting for the target again
+            limit = bid;
+            note = "take profit leftover";
+            log.info("Strat3 — selling leftover {} {} x{} at bid {} (entry {})",
+                    position.side, position.ticker, position.remaining, bid, position.entryPrice);
         } else {
             BigDecimal required = requiredProfit(minutesLeft);
             if (profit.compareTo(required) < 0) {
                 return;
             }
-            limit = bid;
-            log.info("Strat3 — take profit {} {} | bid {} - entry {} = +{} >= required +{} with {} min left",
+            // Limit at the entry price sweeps every bid level down to break-even in one order,
+            // so a thin best bid doesn't leave contracts behind
+            limit = position.entryPrice.min(bid);
+            position.takingProfit = true;
+            note = "take profit";
+            log.info("Strat3 — take profit {} {} | bid {} - entry {} = +{} >= required +{} with {} min left | selling down to {}",
                     position.side, position.ticker, bid, position.entryPrice, profit, required,
-                    String.format("%.2f", minutesLeft));
+                    String.format("%.2f", minutesLeft), limit);
         }
         position.buyingDone = true; // once we start selling, stop topping up
         CreateOrderV2Response sell;
@@ -353,7 +367,7 @@ public class ApplyStrat3 {
                 position.side, position.ticker, filled, sellPrice, position.entryPrice, position.remaining);
         ledger.sell("Strat3", position.ticker, position.side, filled, sellPrice == null ? limit : sellPrice,
                 position.entryPrice, TradeLedger.fee(sell, filled),
-                minutesLeft <= forceExitMinutesLeft ? "force exit" : "take profit");
+                note);
         if (position.remaining <= 0) {
             position = null;
         }

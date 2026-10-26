@@ -1,0 +1,200 @@
+package com.service;
+
+import com.model.kalshi.CreateOrderV2Response;
+import com.model.kalshi.KalshiOrderBook;
+import com.model.kalshi.Market;
+import com.model.kalshi.Order;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
+
+import java.math.BigDecimal;
+import java.time.OffsetDateTime;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+
+/** Favorite detection, the maker entry and exit, the fair-value stop, and dry-run simulation. */
+class ApplyStrat6Test {
+    private static final String TICKER = "KXBTC15M-TEST";
+    private static final double STRIKE = 100_000.0;
+    private OrderExecutor orderExecutor;
+    private KalshiService kalshiService;
+    private BrtiIndexStream brti;
+    private ApplyStrat6 strat;
+    private KalshiOrderBook book;
+
+    private static BigDecimal d(String v) {
+        return new BigDecimal(v);
+    }
+
+    private static CreateOrderV2Response response(int count, String yesLegPrice, String orderId) {
+        CreateOrderV2Response r = new CreateOrderV2Response();
+        r.setFillCount(count + ".00");
+        r.setAverageFillPrice(count == 0 ? null : yesLegPrice);
+        r.setOrderId(orderId);
+        return r;
+    }
+
+    private static Order order(String status, int filled, int remaining) {
+        Order o = new Order();
+        ReflectionTestUtils.setField(o, "status", status);
+        ReflectionTestUtils.setField(o, "fillCountFp", filled + ".00");
+        ReflectionTestUtils.setField(o, "remainingCountFp", remaining + ".00");
+        return o;
+    }
+
+    /** NO book with the given bid/ask (YES side mirrors it). */
+    private void noBook(String bid, String ask) {
+        book = new KalshiOrderBook(TICKER);
+        book.setLevel("no", d(bid), d("100"));
+        book.setLevel("yes", BigDecimal.ONE.subtract(d(ask)), d("100"));
+    }
+
+    private void spot(double value) {
+        when(brti.latest()).thenReturn(new BrtiIndexStream.Tick(System.currentTimeMillis(), value));
+    }
+
+    private Object field(String name) {
+        return ReflectionTestUtils.getField(strat, name);
+    }
+
+    @BeforeEach
+    void setUp() {
+        orderExecutor = mock(OrderExecutor.class);
+        kalshiService = mock(KalshiService.class);
+        brti = mock(BrtiIndexStream.class);
+        FifteenMinMarketTracker tracker = mock(FifteenMinMarketTracker.class);
+        KalshiOrderBookStream bookStream = mock(KalshiOrderBookStream.class);
+        strat = new ApplyStrat6(tracker, bookStream, brti, orderExecutor, kalshiService, mock(TradeLedger.class));
+
+        Market market = new Market();
+        market.setTicker(TICKER);
+        market.setFloor_strike(STRIKE);
+        market.setClose_time(OffsetDateTime.now().plusMinutes(8));
+        when(tracker.current()).thenReturn(market);
+        when(bookStream.getBook(TICKER)).thenAnswer(inv -> book);
+        // $10/s vol, 8 min left: BRTI $300 under the strike => fair NO ~0.92
+        spot(STRIKE - 300);
+        when(brti.sigmaLogPerSecond(anyLong(), anyInt())).thenReturn(0.0001);
+
+        ReflectionTestUtils.setField(strat, "dryRun", false);
+        ReflectionTestUtils.setField(strat, "entryStartSecondsLeft", 720L);
+        ReflectionTestUtils.setField(strat, "entryStopSecondsLeft", 180L);
+        ReflectionTestUtils.setField(strat, "minPrice", 0.70);
+        ReflectionTestUtils.setField(strat, "maxPrice", 0.92);
+        ReflectionTestUtils.setField(strat, "maxSpread", 0.05);
+        ReflectionTestUtils.setField(strat, "minEdge", 0.03);
+        ReflectionTestUtils.setField(strat, "yesExtraEdge", 0.02);
+        ReflectionTestUtils.setField(strat, "makerFeeRate", 0.0175);
+        ReflectionTestUtils.setField(strat, "entryTimeoutSeconds", 60L);
+        ReflectionTestUtils.setField(strat, "requoteCooldownSeconds", 5L);
+        ReflectionTestUtils.setField(strat, "takeProfit", 0.04);
+        ReflectionTestUtils.setField(strat, "stopLoss", 0.10);
+        ReflectionTestUtils.setField(strat, "stopSlippage", 0.03);
+        ReflectionTestUtils.setField(strat, "exitBySecondsLeft", 60L);
+        ReflectionTestUtils.setField(strat, "holdToSettlement", true);
+        ReflectionTestUtils.setField(strat, "volMultiplier", 1.0);
+        ReflectionTestUtils.setField(strat, "dollarsPerTrade", 5.0);
+    }
+
+    /** Quotes NO at 0.81 (one cent over the 0.80 bid), and the order fills completely. */
+    private void enterNoAt81() {
+        noBook("0.80", "0.82");
+        when(orderExecutor.submitMaker(eq(TICKER), eq("no"), eq("buy"), anyInt(), any()))
+                .thenReturn(response(0, null, "buy-1"));
+        when(orderExecutor.submitMaker(eq(TICKER), eq("no"), eq("sell"), anyInt(), any()))
+                .thenReturn(response(0, null, "exit-1"));
+        strat.evaluate();
+        verify(orderExecutor).submitMaker(TICKER, "no", "buy", 6, d("0.81")); // floor(5 / 0.81)
+
+        when(kalshiService.getEventOrder("buy-1")).thenReturn(order("executed", 6, 0));
+        ReflectionTestUtils.setField(field("entry"), "lastPollMillis", 0L);
+        strat.evaluate();
+        assertNull(field("entry"));
+        assertNotNull(field("position"));
+        verify(orderExecutor).submitMaker(TICKER, "no", "sell", 6, d("0.85")); // 0.81 + 0.04
+    }
+
+    @Test
+    void buysTheFavoriteAsMakerThenSellsAsMakerAtTarget() {
+        enterNoAt81();
+
+        when(kalshiService.getEventOrder("exit-1")).thenReturn(order("executed", 6, 0));
+        ReflectionTestUtils.setField(field("position"), "lastPollMillis", 0L);
+        strat.evaluate();
+
+        assertNull(field("position"), "trade should be closed by the maker fill");
+        verify(orderExecutor, never()).submit(any(), any(), any(), anyInt(), any(), any());
+        verify(kalshiService, never()).cancelOrder(any(), any());
+    }
+
+    @Test
+    void noQuoteWithoutEdge() {
+        spot(STRIKE); // fair 0.50: the 0.80 favorite is overpriced
+        noBook("0.80", "0.82");
+        strat.evaluate();
+        verify(orderExecutor, never()).submitMaker(any(), any(), any(), anyInt(), any());
+    }
+
+    @Test
+    void noQuoteOnALongshot() {
+        spot(STRIKE + 300); // fair YES ~0.92, but YES is the 0.18 side here — the favorite is NO, overpriced
+        noBook("0.80", "0.82");
+        strat.evaluate();
+        verify(orderExecutor, never()).submitMaker(any(), any(), any(), anyInt(), any());
+    }
+
+    @Test
+    void cancelsTheBuyWhenTheEdgeDisappears() {
+        noBook("0.80", "0.82");
+        when(orderExecutor.submitMaker(any(), any(), any(), anyInt(), any())).thenReturn(response(0, null, "buy-1"));
+        strat.evaluate();
+
+        spot(STRIKE);
+        when(kalshiService.getEventOrder("buy-1")).thenReturn(order("canceled", 0, 0));
+        strat.evaluate();
+
+        verify(kalshiService).cancelOrder("buy-1", TICKER);
+        assertNull(field("entry"));
+        assertNull(field("position"));
+    }
+
+    @Test
+    void stopsOutWhenFairValueFalls() {
+        enterNoAt81();
+
+        spot(STRIKE + 200); // BTC rallied: fair NO falls far below the 0.81 entry
+        ReflectionTestUtils.setField(field("position"), "lastPollMillis", System.currentTimeMillis()); // skip regular poll
+        when(kalshiService.getEventOrder("exit-1")).thenReturn(order("canceled", 0, 0));
+        when(orderExecutor.submit(eq(TICKER), eq("no"), eq("sell"), eq(6), any(), eq(OrderExecutor.IMMEDIATE_OR_CANCEL)))
+                .thenReturn(response(6, "0.2300", "sell-1")); // NO sold at 0.77
+        strat.evaluate();
+
+        verify(kalshiService).cancelOrder("exit-1", TICKER);
+        verify(orderExecutor).submit(TICKER, "no", "sell", 6, d("0.77"), OrderExecutor.IMMEDIATE_OR_CANCEL);
+        assertNull(field("position"));
+    }
+
+    @Test
+    void dryRunSimulatesMakerFillsWithoutOrders() {
+        ReflectionTestUtils.setField(strat, "dryRun", true);
+        noBook("0.80", "0.82");
+        strat.evaluate();
+        assertNotNull(field("entry"));
+
+        noBook("0.79", "0.81"); // ask traded down to our 0.81 bid
+        strat.evaluate();
+        assertNotNull(field("position"));
+
+        noBook("0.85", "0.87"); // bid reached the 0.85 target
+        strat.evaluate();
+        assertNull(field("position"));
+
+        noBook("0.80", "0.82");
+        strat.evaluate();
+        assertNull(field("entry"), "one trade per market");
+        verifyNoInteractions(orderExecutor, kalshiService);
+    }
+}
