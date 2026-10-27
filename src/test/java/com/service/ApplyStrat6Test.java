@@ -10,6 +10,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 import java.math.BigDecimal;
 import java.time.OffsetDateTime;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -99,6 +100,11 @@ class ApplyStrat6Test {
         ReflectionTestUtils.setField(strat, "holdToSettlement", true);
         ReflectionTestUtils.setField(strat, "volMultiplier", 1.0);
         ReflectionTestUtils.setField(strat, "dollarsPerTrade", 5.0);
+        ReflectionTestUtils.setField(strat, "momentumWindowSeconds", 45L);
+        ReflectionTestUtils.setField(strat, "maxAdverseMoveSigmas", 1.0);
+        ReflectionTestUtils.setField(strat, "shortVolWindowSeconds", 60L);
+        ReflectionTestUtils.setField(strat, "minShortVolReturns", 30);
+        ReflectionTestUtils.setField(strat, "maxVolRatio", 2.0);
     }
 
     /** Quotes NO at 0.81 (one cent over the 0.80 bid), and the order fills completely. */
@@ -130,6 +136,25 @@ class ApplyStrat6Test {
         assertNull(field("position"), "trade should be closed by the maker fill");
         verify(orderExecutor, never()).submit(any(), any(), any(), anyInt(), any(), any());
         verify(kalshiService, never()).cancelOrder(any(), any());
+    }
+
+    @Test
+    void noQuoteWhileBtcIsMovingAgainstTheSide() {
+        // NO loses as BTC rises: +$90 in 45s is ~1.35 sigma at $10/s
+        long now = System.currentTimeMillis();
+        when(brti.recentTicks(45L)).thenReturn(List.of(
+                new BrtiIndexStream.Tick(now - 45_000, STRIKE - 390), new BrtiIndexStream.Tick(now, STRIKE - 300)));
+        noBook("0.80", "0.82");
+        strat.evaluate();
+        verify(orderExecutor, never()).submitMaker(any(), any(), any(), anyInt(), any());
+    }
+
+    @Test
+    void noQuoteWhileShortTermVolSpikes() {
+        when(brti.sigmaLogPerSecond(eq(60L), anyInt())).thenReturn(0.0003); // 3x the long-window vol
+        noBook("0.80", "0.82");
+        strat.evaluate();
+        verify(orderExecutor, never()).submitMaker(any(), any(), any(), anyInt(), any());
     }
 
     @Test

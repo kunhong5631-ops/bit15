@@ -2,9 +2,7 @@ package com.service;
 
 import com.model.kalshi.CreateOrderV2Request;
 import com.model.kalshi.CreateOrderV2Response;
-import com.model.kalshi.OpenPosition;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
@@ -15,7 +13,6 @@ import java.util.UUID;
  * Places Kalshi orders in strategy terms ("buy 10 NO at 0.30") and translates them
  * into the V2 order format, which is expressed only on the YES leg.
  */
-@Slf4j
 @Service
 @RequiredArgsConstructor
 public class OrderExecutor {
@@ -23,32 +20,6 @@ public class OrderExecutor {
     public static final String IMMEDIATE_OR_CANCEL = "immediate_or_cancel";
 
     private final KalshiService kalshiService;
-
-    /**
-     * Resting (GTC) buy. Returns the opened position, or null if Kalshi returned no response.
-     */
-    public OpenPosition buy(String ticker, String side, int count, BigDecimal priceDollars) {
-        CreateOrderV2Response response = submit(ticker, side, "buy", count, priceDollars, GOOD_TILL_CANCELED);
-        if (response == null) {
-            log.error("Order failed — null response for {} {} x{}", side, ticker, count);
-            return null;
-        }
-        log.info("Bought {} | ticker: {} | filled: {} | avgPrice: ${}",
-                side, ticker, response.getFillCount(), fillPrice(side, response));
-        return new OpenPosition(ticker, side, response);
-    }
-
-    /** Sells everything that filled in the position, at the position's average fill price. */
-    public void sell(OpenPosition position) {
-        CreateOrderV2Response buy = position.getOrderResponse();
-        int filledContracts = (int) Double.parseDouble(buy.getFillCount());
-        log.info("Preparing SELL order | ticker={} | outcomeSide={} | filledContracts={} | orderId={}",
-                position.getTicker(), position.getOutcomeSide(), filledContracts, buy.getOrderId());
-        submit(position.getTicker(), position.getOutcomeSide(), "sell", filledContracts,
-                fillPrice(position.getOutcomeSide(), buy), GOOD_TILL_CANCELED);
-        log.info("SELL submitted | ticker={} | side={} | count={}",
-                position.getTicker(), position.getOutcomeSide(), filledContracts);
-    }
 
     /**
      * Average fill price for the side actually traded, or null if nothing filled.

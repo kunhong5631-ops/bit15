@@ -186,7 +186,11 @@ Example with `takeProfit=0.10`, `takeProfitDecayPerMinute=0.01`, `minTakeProfit=
 | `strat.yoloWindowEndSecondsLeft`                            | Stop buying once fewer than this many seconds remain (`15`)           |
 | `strat.yoloPriceRange`                                       | Only buy if BTC is within this many dollars of the baseline           |
 | `strat.yoloMultiplier`                                       | Only buy if the payout multiplier is above this                       |
-| `strat.yoloPriceToSpend`                                     | Dollars per yolo buy                                                  |
+| `strat.yoloMinTrend` / `strat.yoloTrendWindowSeconds`        | Only buy if BRTI moved this many dollars toward the side over the window |
+| `strat.minEdge`                                              | Only buy if fair value (final-minute average model) - ask - taker fee is at least this |
+| `strat.takerFeeRate`                                         | Kalshi taker fee rate used in the edge (`0.07`)                       |
+| `strat.volWindowSeconds` / `minVolReturns` / `volMultiplier` | Volatility for fair value (one-second BRTI returns)                   |
+| `strat.yoloPriceToSpend`                                     | Dollars per yolo buy (immediate-or-cancel, held to settlement)        |
 | `strat.slippageCents`                                        | Added to the ask when sizing an order (in `application.properties`)   |
 
 ### BTC price stream — `application.properties`
