@@ -22,6 +22,7 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Duration;
 import java.time.OffsetDateTime;
+import java.util.List;
 
 /**
  * "Favorite maker" on the BTC 15-minute markets: buy the favorite as a maker when it already has
@@ -36,7 +37,9 @@ import java.time.OffsetDateTime;
  * ask is within [minPrice, maxPrice] and whose spread is at most maxSpread, quote one cent above
  * its best bid (never at or through the ask). Only if fair value P(side) from BRTI vs the strike
  * (as in Strat5), minus that price and the maker fee, is at least minEdge (+ yesExtraEdge for YES),
- * rest a post-only buy there. Cancel it if the edge goes away, after entryTimeoutSeconds, or once
+ * rest a post-only buy there. Our bid fills when BTC moves toward the strike, so don't quote (and cancel a
+ * resting buy) while BTC is already moving against the side, or short-term vol spikes above the vol fair
+ * value is priced with. Cancel it if the edge goes away, after entryTimeoutSeconds, or once
  * entries stop; if nothing filled, re-quote after requoteCooldownSeconds.
  *
  * Exit: rest a post-only sell at entry + takeProfit. If fair value falls to entry - stopLoss,
@@ -56,6 +59,10 @@ public class ApplyStrat6 {
     private static final String TIMER_TICK = "";
     /** Fastest order-status check, used when the book suggests one of our orders just traded. */
     private static final long ORDER_POLL_MS = 1_000;
+    /** Wait before re-quoting after insufficient_balance; the balance rarely comes back within seconds. */
+    private static final long BALANCE_BACKOFF_MS = 60_000;
+    /** Longest wait between failed taker exits (doubles from ORDER_POLL_MS on each error). */
+    private static final long MAX_TAKER_BACKOFF_MS = 8_000;
     private static final BigDecimal CENT = new BigDecimal("0.01");
 
     private final FifteenMinMarketTracker marketTracker;
@@ -107,6 +114,16 @@ public class ApplyStrat6 {
     private int minVolReturns;
     @Value("${strat6.volMultiplier}")
     private double volMultiplier;
+    @Value("${strat6.momentumWindowSeconds}")
+    private long momentumWindowSeconds;
+    @Value("${strat6.maxAdverseMoveSigmas}")
+    private double maxAdverseMoveSigmas;
+    @Value("${strat6.shortVolWindowSeconds}")
+    private long shortVolWindowSeconds;
+    @Value("${strat6.minShortVolReturns}")
+    private int minShortVolReturns;
+    @Value("${strat6.maxVolRatio}")
+    private double maxVolRatio;
     @Value("${strat6.dollarsPerTrade}")
     private double dollarsPerTrade;
     // ─── State (guarded by "this") ────────────────────────────────────────────
@@ -120,6 +137,8 @@ public class ApplyStrat6 {
     private Entry entry;
     /** Contracts held and being exited, or null. */
     private Position position;
+    /** Last reason a quote was blocked by the BRTI filters, so each new reason is logged once. */
+    private String lastBlockReason;
     private Scheduler strategyThread;
     private Disposable subscription;
 
@@ -158,6 +177,9 @@ public class ApplyStrat6 {
         BigDecimal makerFeesBooked = BigDecimal.ZERO;
         long lastPollMillis;
         long lastExitAttemptMillis;
+        /** Taker exits are throttled so a failing stop can't flood the rate limit. */
+        long nextTakerAttemptMillis;
+        int takerErrors;
         boolean holdLogged;
         double realizedPnl;
 
@@ -257,6 +279,39 @@ public class ApplyStrat6 {
         return minEdge + (side.equals("yes") ? yesExtraEdge : 0);
     }
 
+    /**
+     * Why a maker buy on `side` shouldn't rest right now, or null if it's fine. Our bid fills when BTC
+     * moves toward the strike, so skip (and cancel) while it's already doing that faster than usual, or
+     * while short-term volatility is well above the volatility fair value is priced with.
+     */
+    private String brtiBlockReason(String side) {
+        Double sigmaLong = brti.sigmaLogPerSecond(volWindowSeconds, minVolReturns);
+        if (sigmaLong == null || sigmaLong == 0) {
+            return null;
+        }
+        Double sigmaShort = brti.sigmaLogPerSecond(shortVolWindowSeconds, minShortVolReturns);
+        if (sigmaShort != null && sigmaShort / sigmaLong > maxVolRatio) {
+            return String.format("%ds vol %.1fx the %ds vol", shortVolWindowSeconds, sigmaShort / sigmaLong, volWindowSeconds);
+        }
+        List<BrtiIndexStream.Tick> recent = brti.recentTicks(momentumWindowSeconds);
+        if (recent.size() < 2) {
+            return null;
+        }
+        BrtiIndexStream.Tick first = recent.get(0);
+        BrtiIndexStream.Tick last = recent.get(recent.size() - 1);
+        double seconds = (last.timeMs() - first.timeMs()) / 1000.0;
+        if (seconds <= 0) {
+            return null;
+        }
+        // YES loses as BTC falls, NO as it rises; measure the move in sigmas over the time it took
+        double move = Math.log(last.value() / first.value()) * (side.equals("yes") ? -1 : 1);
+        double sigmas = move / (sigmaLong * Math.sqrt(seconds));
+        if (sigmas > maxAdverseMoveSigmas) {
+            return String.format("BTC moved %.1f sigma against %s in %.0fs", sigmas, side.toUpperCase(), seconds);
+        }
+        return null;
+    }
+
     // ─── Entry ────────────────────────────────────────────────────────────────
 
     /** Quotes a maker buy on `side` if it's the favorite and has the edge; true if an order went out. */
@@ -275,6 +330,15 @@ public class ApplyStrat6 {
                     String.format("%.3f", edge), requiredEdge(side), String.format("%.3f", fair));
             return false;
         }
+        String blocked = brtiBlockReason(side);
+        if (blocked != null) {
+            if (!blocked.equals(lastBlockReason)) {
+                log.info("Strat6 — {} has edge {} but not quoting: {}", side.toUpperCase(), String.format("%.3f", edge), blocked);
+            }
+            lastBlockReason = blocked;
+            return false;
+        }
+        lastBlockReason = null;
         int count = (int) Math.floor(dollarsPerTrade / price.doubleValue());
         if (count < 1) {
             return false;
@@ -288,8 +352,10 @@ public class ApplyStrat6 {
                 e.orderId = response == null ? null : response.getOrderId();
             } catch (Exception ex) {
                 // e.g. post-only rejected because the ask moved onto our price
-                log.warn("Strat6 — maker buy not placed ({}), re-quoting in {}s", ex.getMessage(), requoteCooldownSeconds);
-                cooldownUntilMillis = System.currentTimeMillis() + requoteCooldownSeconds * 1000;
+                long backoffMs = String.valueOf(ex.getMessage()).contains("insufficient_balance")
+                        ? BALANCE_BACKOFF_MS : requoteCooldownSeconds * 1000;
+                log.warn("Strat6 — maker buy not placed ({}), re-quoting in {}s", ex.getMessage(), backoffMs / 1000);
+                cooldownUntilMillis = System.currentTimeMillis() + backoffMs;
                 return true;
             }
             if (e.orderId == null) {
@@ -326,6 +392,8 @@ public class ApplyStrat6 {
         } else if (!(edge >= requiredEdge(entry.side) - cancelEdgeBuffer)) {
             // The buffer keeps a small dip in fair value from cancelling and re-posting every few seconds
             cancelWhy = "edge gone (" + String.format("%.3f", edge) + ")";
+        } else {
+            cancelWhy = brtiBlockReason(entry.side);
         }
         if (cancelWhy != null) {
             cancelEntry();
@@ -523,17 +591,28 @@ public class ApplyStrat6 {
     }
 
     private void takerExit(BigDecimal limit, String why) {
+        long now = System.currentTimeMillis();
+        if (now < position.nextTakerAttemptMillis) {
+            return;
+        }
         CreateOrderV2Response response;
         try {
             response = orderExecutor.submit(position.ticker, position.side, "sell", position.remaining, limit,
                     OrderExecutor.IMMEDIATE_OR_CANCEL);
         } catch (Exception e) {
-            log.error("Strat6 — exit SELL {} x{} @ {} failed, will retry", position.side, position.remaining, limit, e);
+            // Back off exponentially: retrying every tick on a 429 only keeps the shared key rate-limited
+            long backoffMs = Math.min(ORDER_POLL_MS << Math.min(position.takerErrors, 4), MAX_TAKER_BACKOFF_MS);
+            position.takerErrors++;
+            position.nextTakerAttemptMillis = now + backoffMs;
+            log.error("Strat6 — exit SELL {} x{} @ {} failed ({}), retrying in {}ms", position.side,
+                    position.remaining, limit, e.getMessage(), backoffMs);
             return;
         }
+        position.takerErrors = 0;
         int filled = response == null || response.getFillCount() == null
                 ? 0 : (int) Math.floor(Double.parseDouble(response.getFillCount()));
         if (filled == 0) {
+            position.nextTakerAttemptMillis = now + ORDER_POLL_MS;
             log.info("Strat6 — exit SELL {} x{} @ >= {} got no fill, retrying", position.side, position.remaining, limit);
             return;
         }
