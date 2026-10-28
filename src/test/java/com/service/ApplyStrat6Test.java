@@ -86,6 +86,7 @@ class ApplyStrat6Test {
         ReflectionTestUtils.setField(strat, "minPrice", 0.70);
         ReflectionTestUtils.setField(strat, "maxPrice", 0.92);
         ReflectionTestUtils.setField(strat, "maxSpread", 0.05);
+        ReflectionTestUtils.setField(strat, "improveBid", true);
         ReflectionTestUtils.setField(strat, "minEdge", 0.03);
         ReflectionTestUtils.setField(strat, "yesExtraEdge", 0.02);
         ReflectionTestUtils.setField(strat, "makerFeeRate", 0.0175);
@@ -136,6 +137,25 @@ class ApplyStrat6Test {
         assertNull(field("position"), "trade should be closed by the maker fill");
         verify(orderExecutor, never()).submit(any(), any(), any(), anyInt(), any(), any());
         verify(kalshiService, never()).cancelOrder(any(), any());
+    }
+
+    @Test
+    void quotesOneSubCentTickAboveTheBidWhereTheBookIsInTenthsOfACent() {
+        spot(STRIKE - 500); // fair NO ~0.99, so 0.90+ has edge
+        ReflectionTestUtils.setField(strat, "maxPrice", 0.94);
+        noBook("0.905", "0.910");
+        strat.evaluate();
+        // not 0.91 (a cent up, which is the ask) or 0.90 (rounded down below the bid)
+        verify(orderExecutor).submitMaker(eq(TICKER), eq("no"), eq("buy"), anyInt(),
+                argThat(p -> p.compareTo(d("0.906")) == 0));
+    }
+
+    @Test
+    void joinsTheBestBidUnlessImproveBidIsOn() {
+        ReflectionTestUtils.setField(strat, "improveBid", false);
+        noBook("0.80", "0.82");
+        strat.evaluate();
+        verify(orderExecutor).submitMaker(TICKER, "no", "buy", 6, d("0.80")); // floor(5 / 0.80)
     }
 
     @Test

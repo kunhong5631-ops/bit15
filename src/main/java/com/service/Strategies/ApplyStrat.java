@@ -82,6 +82,8 @@ public class ApplyStrat {
     private int minVolReturns;
     @Value("${strat.volMultiplier}")
     private double volMultiplier;
+    @Value("${strat.calibrationSecondsLeft}")
+    private long calibrationSecondsLeft;
     // ─── State ────────────────────────────────────────────────────────────────
     private volatile Market currentMarket;
     /** One buy attempt per market, whether it filled, missed or failed. */
@@ -94,6 +96,12 @@ public class ApplyStrat {
     private BigDecimal bookedCost = BigDecimal.ZERO;
     /** Logged once per market so the window opening is visible without per-second spam. */
     private boolean windowOpenLogged;
+    /**
+     * Every market, traded or not, logs fair value vs the asks at calibrationSecondsLeft and then the
+     * result, so the model can be checked against ~96 markets a day instead of a handful of trades.
+     */
+    private String calibration;
+    private boolean resultLogged;
     private Scheduler strategyThread;
     private Disposable signalSubscription;
 
@@ -135,12 +143,13 @@ public class ApplyStrat {
             return;
         }
         long secondsLeft = PriceUtils.secondsUntil(market.getClose_time());
-        if (secondsLeft > yoloWindowStartSecondsLeft || secondsLeft < yoloWindowEndSecondsLeft) {
-            return;
-        }
         Double strike = market.getFloor_strike();
         KalshiOrderBook book = bookStream.getBook(market.getTicker());
         BrtiIndexStream.Tick spot = brti.latest();
+        calibrate(market, secondsLeft, strike, book, spot);
+        if (secondsLeft > yoloWindowStartSecondsLeft || secondsLeft < yoloWindowEndSecondsLeft) {
+            return;
+        }
         if (!windowOpenLogged) {
             windowOpenLogged = true;
             log.info("Yolo window open — {}s left | strike ${} | BRTI {} | {}",
@@ -164,34 +173,38 @@ public class ApplyStrat {
 
     /** Fresh market: reset per-market state. */
     private void onNewMarket(Market market) {
+        if (currentMarket != null) {
+            logResult(currentMarket); // the closed market's last tick can arrive just before the roll
+        }
         if (positionSide != null && currentMarket != null) {
             holdToSettlement(currentMarket);
         }
         bought = false;
         windowOpenLogged = false;
+        calibration = null;
+        resultLogged = false;
         log.info("New market {} — strike: ${}", market.getTicker(), market.getFloor_strike());
     }
 
     // ─── Strat ───────────────────────────────────────────────────────────────
     private void yolo(KalshiOrderBook book, double price, double strike) {
+        // Only the side being bought needs an ask: a 1c longshot often has no bids, i.e. no ask on the other side
         BigDecimal yesAskDollars = book.bestYesAsk();
         BigDecimal noAskDollars = book.bestNoAsk();
-        if (yesAskDollars == null || noAskDollars == null) {
+        if (yesAskDollars == null && noAskDollars == null) {
             return;
         }
         Double trend = trend();
         if (trend == null) {
             return;
         }
-        double yesAsk = yesAskDollars.doubleValue();
-        double noAsk = noAskDollars.doubleValue();
-        double yesPayoutRatio = payoutRatio(yesAsk);
-        double noPayoutRatio = payoutRatio(noAsk);
+        double yesPayoutRatio = yesAskDollars == null ? 0 : payoutRatio(yesAskDollars.doubleValue());
+        double noPayoutRatio = noAskDollars == null ? 0 : payoutRatio(noAskDollars.doubleValue());
         double priceDelta = Math.abs(price - strike);
         // Evaluated on every book change, so the routine checks are DEBUG
         String trendText = String.format("%+.2f over %ds", trend, yoloTrendWindowSeconds);
         log.debug("Yolo — BRTI {} | delta: {} | trend {} | yes ask: {} - yes: {}x | no ask: {} - no: {}x",
-                price, priceDelta, trendText, yesAsk, yesPayoutRatio, noAsk, noPayoutRatio);
+                price, priceDelta, trendText, yesAskDollars, yesPayoutRatio, noAskDollars, noPayoutRatio);
         if (priceDelta > yoloPriceRange) {
             log.debug("Yolo skipped — price delta {} exceeds range {}", priceDelta, yoloPriceRange);
             return;
@@ -209,29 +222,32 @@ public class ApplyStrat {
         } else {
             return;
         }
-        Double fairYes = fairProbYes(price, strike);
-        if (fairYes == null) {
+        FairValue fv = fairValue(price, strike);
+        if (fv == null) {
             return;
         }
-        double fair = side.equals("yes") ? fairYes : 1 - fairYes;
+        double fair = side.equals("yes") ? fv.pYes() : 1 - fv.pYes();
         double edge = fair - ask.doubleValue() - TwapSettlementModel.takerFee(ask.doubleValue(), takerFeeRate);
         if (edge < minEdge) {
             log.debug("Yolo skipped — {} trend {} but fair {} vs ask {} (edge {} < {})", side, trendText,
                     String.format("%.4f", fair), ask, String.format("%.4f", edge), minEdge);
             return;
         }
-        log.info("Yolo — BUY {} | delta: {} | trend {} toward {} | ask: {} ({}x) | fair {} (edge {}) | {}",
+        log.info("Yolo — BUY {} | delta: {} | trend {} toward {} | ask: {} ({}x) | fair {} (edge {}) | {} | {}",
                 side, String.format("%.2f", priceDelta), trendText, side.toUpperCase(), ask,
                 String.format("%.1f", payoutRatio(ask.doubleValue())), String.format("%.4f", fair),
-                String.format("%.4f", edge), book);
+                String.format("%.4f", edge), fv.context(), book);
         buy(currentMarket, side, (int) Math.floor(yoloPriceToSpend / PriceUtils.withSlippage(ask.doubleValue(), slippageCents)), ask);
     }
+
+    /** P(YES) and the inputs it came from, for the logs. */
+    private record FairValue(double pYes, String context) {}
 
     /**
      * P(YES) from TwapSettlementModel, or null without the data for it. Inside the final minute it uses
      * the running average of the ticks already in (they're locked into the result); before it, spot.
      */
-    private Double fairProbYes(double spot, double strike) {
+    private FairValue fairValue(double spot, double strike) {
         Double sigmaLog = brti.sigmaLogPerSecond(volWindowSeconds, minVolReturns);
         if (sigmaLog == null) {
             return null;
@@ -240,15 +256,58 @@ public class ApplyStrat {
         long closeMs = currentMarket.getClose_time().toInstant().toEpochMilli();
         long msLeft = closeMs - System.currentTimeMillis();
         if (msLeft > TwapSettlementModel.WINDOW_TICKS * 1000L) {
-            return TwapSettlementModel.probYesBeforeFinalMinute(spot, strike, sigma,
-                    (msLeft - TwapSettlementModel.WINDOW_TICKS * 1000L) / 1000.0);
+            return new FairValue(TwapSettlementModel.probYesBeforeFinalMinute(spot, strike, sigma,
+                    (msLeft - TwapSettlementModel.WINDOW_TICKS * 1000L) / 1000.0),
+                    String.format("before final minute | sigma $%.2f/s", sigma));
         }
-        BrtiIndexStream.FinalMinute fm = brti.finalMinute();
-        // The running average must belong to THIS market's final minute: (close - 60s, close]
-        if (fm == null || fm.count() < 1 || fm.tickTimeMs() <= closeMs - 60_000 || fm.tickTimeMs() > closeMs) {
+        BrtiIndexStream.FinalMinute fm = thisMarketsFinalMinute(closeMs);
+        if (fm == null || fm.count() < 1) {
             return null;
         }
-        return TwapSettlementModel.probYes(fm.avg(), fm.count(), spot, strike, sigma);
+        return new FairValue(TwapSettlementModel.probYes(fm.avg(), fm.count(), spot, strike, sigma),
+                String.format("known %d/60 avg %.2f | need %.2f | sigma $%.2f/s", fm.count(), fm.avg(),
+                        TwapSettlementModel.requiredRemainingAverage(fm.avg(), fm.count(), strike), sigma));
+    }
+
+    /** The running final-minute average if it belongs to the market closing at closeMs: (close - 60s, close]. */
+    private BrtiIndexStream.FinalMinute thisMarketsFinalMinute(long closeMs) {
+        BrtiIndexStream.FinalMinute fm = brti.finalMinute();
+        return fm == null || fm.tickTimeMs() <= closeMs - 60_000 || fm.tickTimeMs() > closeMs ? null : fm;
+    }
+
+    // ─── Calibration ──────────────────────────────────────────────────────────
+
+    /** Once per market at calibrationSecondsLeft: fair value vs the asks, whether or not anything is bought. */
+    private void calibrate(Market market, long secondsLeft, Double strike, KalshiOrderBook book,
+                           BrtiIndexStream.Tick spot) {
+        if (calibration == null && secondsLeft <= calibrationSecondsLeft && secondsLeft > 0
+                && strike != null && book != null && spot != null) {
+            FairValue fv = fairValue(spot.value(), strike);
+            if (fv != null) {
+                calibration = String.format("fair YES %.4f at %ds | YES ask %s NO ask %s | spot %.2f strike %.2f | %s",
+                        fv.pYes(), secondsLeft, book.bestYesAsk(), book.bestNoAsk(), spot.value(), strike, fv.context());
+                log.info("Yolo CALIBRATE {} | {}", market.getTicker(), calibration);
+            }
+        }
+        if (secondsLeft <= 0) {
+            logResult(market);
+        }
+    }
+
+    /** Once all 60 final-minute ticks are in, the result is known: log it next to the calibration line. */
+    private void logResult(Market market) {
+        if (calibration == null || resultLogged || market.getFloor_strike() == null) {
+            return;
+        }
+        BrtiIndexStream.FinalMinute fm = thisMarketsFinalMinute(market.getClose_time().toInstant().toEpochMilli());
+        if (fm == null || fm.count() < TwapSettlementModel.WINDOW_TICKS) {
+            return;
+        }
+        resultLogged = true;
+        double strike = market.getFloor_strike();
+        boolean yes = TwapSettlementModel.probYes(fm.avg(), fm.count(), fm.avg(), strike, 0) == 1.0;
+        log.info("Yolo RESULT {} -> {} | final avg {} vs strike {} | {}", market.getTicker(), yes ? "YES" : "NO",
+                String.format("%.2f", fm.avg()), String.format("%.2f", strike), calibration);
     }
 
     /**

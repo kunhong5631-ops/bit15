@@ -34,8 +34,8 @@ import java.util.List;
  * (no taker fee, earns the spread instead of paying it), and asks YES for extra edge.
  *
  * Entry: between entryStartSecondsLeft and entryStopSecondsLeft before close, for the side whose
- * ask is within [minPrice, maxPrice] and whose spread is at most maxSpread, quote one cent above
- * its best bid (never at or through the ask). Only if fair value P(side) from BRTI vs the strike
+ * ask is within [minPrice, maxPrice] and whose spread is at most maxSpread, join its best bid
+ * (or, with improveBid, quote one tick above it, never at or through the ask). Only if fair value P(side) from BRTI vs the strike
  * (as in Strat5), minus that price and the maker fee, is at least minEdge (+ yesExtraEdge for YES),
  * rest a post-only buy there. Our bid fills when BTC moves toward the strike, so don't quote (and cancel a
  * resting buy) while BTC is already moving against the side, or short-term vol spikes above the vol fair
@@ -64,6 +64,7 @@ public class ApplyStrat6 {
     /** Longest wait between failed taker exits (doubles from ORDER_POLL_MS on each error). */
     private static final long MAX_TAKER_BACKOFF_MS = 8_000;
     private static final BigDecimal CENT = new BigDecimal("0.01");
+    private static final BigDecimal MILLI = new BigDecimal("0.001");
 
     private final FifteenMinMarketTracker marketTracker;
     private final KalshiOrderBookStream bookStream;
@@ -84,6 +85,8 @@ public class ApplyStrat6 {
     private double maxPrice;
     @Value("${strat6.maxSpread}")
     private double maxSpread;
+    @Value("${strat6.improveBid}")
+    private boolean improveBid;
     @Value("${strat6.minEdge}")
     private double minEdge;
     @Value("${strat6.yesExtraEdge}")
@@ -322,8 +325,10 @@ public class ApplyStrat6 {
                 || ask.doubleValue() < minPrice || ask.doubleValue() > maxPrice) {
             return false;
         }
-        // One cent above the best bid, but never at the ask (post-only would be rejected)
-        BigDecimal price = bid.add(CENT).min(ask.subtract(CENT)).max(bid).setScale(2, RoundingMode.DOWN);
+        // Join the best bid, or (improveBid) one tick above it but never at the ask (post-only would be
+        // rejected). Joining leaves others ahead in the queue to absorb a seller who knows the price is falling.
+        BigDecimal tick = tick(bid, ask);
+        BigDecimal price = improveBid ? bid.add(tick).min(ask.subtract(tick)).max(bid) : bid;
         double edge = edge(fair, price);
         if (edge < requiredEdge(side)) {
             log.debug("Strat6 — {} favorite {}/{} but edge {} < {} (fair {})", side, bid, ask,
@@ -366,6 +371,18 @@ public class ApplyStrat6 {
         }
         entry = e;
         return true;
+    }
+
+    /**
+     * The book's price step: 0.1c where Kalshi quotes sub-cent prices (above 90c / below 10c), else 1c.
+     * Read off the book, since stepping a whole cent there and rounding to cents bids below the best bid.
+     */
+    private static BigDecimal tick(BigDecimal bid, BigDecimal ask) {
+        return subCent(bid) || subCent(ask) ? MILLI : CENT;
+    }
+
+    private static boolean subCent(BigDecimal price) {
+        return price.stripTrailingZeros().scale() > 2;
     }
 
     private void manageEntry(KalshiOrderBook book, long secondsLeft) {
@@ -469,8 +486,9 @@ public class ApplyStrat6 {
             return;
         }
         doneThisMarket = true;
+        // Keep a sub-cent entry's precision (0.905 + 0.08 -> 0.985), else whole cents
         BigDecimal target = e.price.add(BigDecimal.valueOf(takeProfit)).min(new BigDecimal("0.99"))
-                .setScale(2, RoundingMode.HALF_UP);
+                .setScale(Math.max(2, e.price.stripTrailingZeros().scale()), RoundingMode.HALF_UP);
         position = new Position(e.ticker, e.side, e.price, e.filled, target);
         log.info("Strat6 — holding {} {} x{} @ {} ({}) | exit target {}", e.side.toUpperCase(), e.ticker, e.filled,
                 e.price, why, target);

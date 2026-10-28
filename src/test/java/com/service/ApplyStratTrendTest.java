@@ -13,6 +13,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
@@ -134,6 +136,15 @@ class ApplyStratTrendTest {
     }
 
     @Test
+    void buysTheLongshotEvenWhenNobodyBidsOnIt() {
+        book = new KalshiOrderBook(TICKER);
+        book.setLevel("no", d("0.96"), d("100")); // YES ask 0.04, but no YES bids, so no NO ask
+        brtiMinute(STRIKE - 12, STRIKE - 4, 60);
+        signal();
+        verifyBuy("yes");
+    }
+
+    @Test
     void noBuyWhenTheTrendIsAwayFromTheLongshot() {
         yesIsTheLongshot();
         brtiMinute(STRIKE - 4, STRIKE - 12, 60); // falling: YES is getting less likely
@@ -201,6 +212,31 @@ class ApplyStratTrendTest {
         brtiMinute(STRIKE - 12, STRIKE - 4, 60);
         signal(); // finalMinute() is null
         verifyNoBuy();
+    }
+
+    @Test
+    void logsCalibrationEveryMarketThenTheResultAtTheRoll() {
+        ReflectionTestUtils.setField(strat, "calibrationSecondsLeft", 30L);
+        closesIn(30);
+        book = new KalshiOrderBook(TICKER);
+        book.setLevel("no", d("0.50"), d("100"));
+        book.setLevel("yes", d("0.48"), d("100")); // a coin flip: nothing to buy
+        brtiMinute(STRIKE - 3, STRIKE + 3, 60);
+        finalMinute(STRIKE + 1, 30);
+        signal();
+        verifyNoBuy();
+        assertNotNull(ReflectionTestUtils.getField(strat, "calibration"));
+
+        long close = market.getClose_time().toInstant().toEpochMilli();
+        when(brti.finalMinute()).thenReturn(new BrtiIndexStream.FinalMinute(STRIKE + 2, 60, close));
+        Market next = new Market();
+        next.setTicker("KXBTC15M-NEXT");
+        next.setFloor_strike(STRIKE);
+        next.setClose_time(OffsetDateTime.now().plusMinutes(15));
+        Market closed = market;
+        when(tracker.current()).thenReturn(next);
+        ReflectionTestUtils.invokeMethod(strat, "logResult", closed);
+        assertTrue((Boolean) ReflectionTestUtils.getField(strat, "resultLogged"));
     }
 
     @Test
