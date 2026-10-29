@@ -18,7 +18,9 @@ import reactor.core.scheduler.Schedulers;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import static com.util.PriceUtils.payoutRatio;
 
@@ -47,6 +49,7 @@ import static com.util.PriceUtils.payoutRatio;
 public class ApplyStrat {
     /** Emitted every second so the time window is checked even when the book is quiet. */
     private static final String TIMER_TICK = "";
+    private static final long CALIBRATION_SLACK_SECONDS = 10;
 
     private final OrderExecutor orderExecutor;
     private final KalshiOrderBookStream bookStream;
@@ -83,7 +86,7 @@ public class ApplyStrat {
     @Value("${strat.volMultiplier}")
     private double volMultiplier;
     @Value("${strat.calibrationSecondsLeft}")
-    private long calibrationSecondsLeft;
+    private long[] calibrationSecondsLeft;
     // ─── State ────────────────────────────────────────────────────────────────
     private volatile Market currentMarket;
     /** One buy attempt per market, whether it filled, missed or failed. */
@@ -97,10 +100,10 @@ public class ApplyStrat {
     /** Logged once per market so the window opening is visible without per-second spam. */
     private boolean windowOpenLogged;
     /**
-     * Every market, traded or not, logs fair value vs the asks at calibrationSecondsLeft and then the
-     * result, so the model can be checked against ~96 markets a day instead of a handful of trades.
+     * Every market, traded or not, logs fair value vs the asks at each calibrationSecondsLeft checkpoint
+     * and then the result, so the model can be checked against ~96 markets a day instead of a handful of trades.
      */
-    private String calibration;
+    private final Map<Long, String> calibrations = new LinkedHashMap<>();
     private boolean resultLogged;
     private Scheduler strategyThread;
     private Disposable signalSubscription;
@@ -181,7 +184,7 @@ public class ApplyStrat {
         }
         bought = false;
         windowOpenLogged = false;
-        calibration = null;
+        calibrations.clear();
         resultLogged = false;
         log.info("New market {} — strike: ${}", market.getTicker(), market.getFloor_strike());
     }
@@ -277,16 +280,26 @@ public class ApplyStrat {
 
     // ─── Calibration ──────────────────────────────────────────────────────────
 
-    /** Once per market at calibrationSecondsLeft: fair value vs the asks, whether or not anything is bought. */
+    /**
+     * Once per market at each calibrationSecondsLeft checkpoint: fair value vs the asks, whether or not
+     * anything is bought. A checkpoint more than CALIBRATION_SLACK_SECONDS late (e.g. just restarted) is
+     * skipped rather than logged under the wrong time.
+     */
     private void calibrate(Market market, long secondsLeft, Double strike, KalshiOrderBook book,
                            BrtiIndexStream.Tick spot) {
-        if (calibration == null && secondsLeft <= calibrationSecondsLeft && secondsLeft > 0
-                && strike != null && book != null && spot != null) {
-            FairValue fv = fairValue(spot.value(), strike);
-            if (fv != null) {
-                calibration = String.format("fair YES %.4f at %ds | YES ask %s NO ask %s | spot %.2f strike %.2f | %s",
-                        fv.pYes(), secondsLeft, book.bestYesAsk(), book.bestNoAsk(), spot.value(), strike, fv.context());
-                log.info("Yolo CALIBRATE {} | {}", market.getTicker(), calibration);
+        if (secondsLeft > 0 && strike != null && book != null && spot != null) {
+            for (long checkpoint : calibrationSecondsLeft) {
+                if (calibrations.containsKey(checkpoint) || secondsLeft > checkpoint
+                        || secondsLeft < checkpoint - CALIBRATION_SLACK_SECONDS) {
+                    continue;
+                }
+                FairValue fv = fairValue(spot.value(), strike);
+                if (fv != null) {
+                    String calibration = String.format("fair YES %.4f at %ds | YES ask %s NO ask %s | spot %.2f strike %.2f | %s",
+                            fv.pYes(), secondsLeft, book.bestYesAsk(), book.bestNoAsk(), spot.value(), strike, fv.context());
+                    calibrations.put(checkpoint, calibration);
+                    log.info("Yolo CALIBRATE {} | {}", market.getTicker(), calibration);
+                }
             }
         }
         if (secondsLeft <= 0) {
@@ -294,9 +307,9 @@ public class ApplyStrat {
         }
     }
 
-    /** Once all 60 final-minute ticks are in, the result is known: log it next to the calibration line. */
+    /** Once all 60 final-minute ticks are in, the result is known: one line per calibration checkpoint. */
     private void logResult(Market market) {
-        if (calibration == null || resultLogged || market.getFloor_strike() == null) {
+        if (calibrations.isEmpty() || resultLogged || market.getFloor_strike() == null) {
             return;
         }
         BrtiIndexStream.FinalMinute fm = thisMarketsFinalMinute(market.getClose_time().toInstant().toEpochMilli());
@@ -306,8 +319,10 @@ public class ApplyStrat {
         resultLogged = true;
         double strike = market.getFloor_strike();
         boolean yes = TwapSettlementModel.probYes(fm.avg(), fm.count(), fm.avg(), strike, 0) == 1.0;
-        log.info("Yolo RESULT {} -> {} | final avg {} vs strike {} | {}", market.getTicker(), yes ? "YES" : "NO",
-                String.format("%.2f", fm.avg()), String.format("%.2f", strike), calibration);
+        for (String calibration : calibrations.values()) {
+            log.info("Yolo RESULT {} -> {} | final avg {} vs strike {} | {}", market.getTicker(), yes ? "YES" : "NO",
+                    String.format("%.2f", fm.avg()), String.format("%.2f", strike), calibration);
+        }
     }
 
     /**

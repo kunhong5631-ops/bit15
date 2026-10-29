@@ -11,9 +11,11 @@ import java.math.BigDecimal;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
@@ -117,6 +119,7 @@ class ApplyStratTrendTest {
         ReflectionTestUtils.setField(strat, "volWindowSeconds", 300L);
         ReflectionTestUtils.setField(strat, "minVolReturns", 120);
         ReflectionTestUtils.setField(strat, "volMultiplier", 1.1);
+        ReflectionTestUtils.setField(strat, "calibrationSecondsLeft", new long[0]);
     }
 
     @Test
@@ -216,7 +219,7 @@ class ApplyStratTrendTest {
 
     @Test
     void logsCalibrationEveryMarketThenTheResultAtTheRoll() {
-        ReflectionTestUtils.setField(strat, "calibrationSecondsLeft", 30L);
+        ReflectionTestUtils.setField(strat, "calibrationSecondsLeft", new long[]{120, 30});
         closesIn(30);
         book = new KalshiOrderBook(TICKER);
         book.setLevel("no", d("0.50"), d("100"));
@@ -225,7 +228,9 @@ class ApplyStratTrendTest {
         finalMinute(STRIKE + 1, 30);
         signal();
         verifyNoBuy();
-        assertNotNull(ReflectionTestUtils.getField(strat, "calibration"));
+        // at 30s left only the 30s checkpoint is due; 120s is too late to log under its own label
+        Map<?, ?> calibrations = (Map<?, ?>) ReflectionTestUtils.getField(strat, "calibrations");
+        assertEquals(Set.of(30L), calibrations.keySet());
 
         long close = market.getClose_time().toInstant().toEpochMilli();
         when(brti.finalMinute()).thenReturn(new BrtiIndexStream.FinalMinute(STRIKE + 2, 60, close));
