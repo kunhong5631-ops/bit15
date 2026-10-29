@@ -337,10 +337,12 @@ public class ApplyStrat6 {
         }
         String blocked = brtiBlockReason(side);
         if (blocked != null) {
-            if (!blocked.equals(lastBlockReason)) {
+            // Compare without the numbers, which change every tick: log once per kind of block
+            String kind = side + ": " + blocked.replaceAll("[0-9.]+", "#");
+            if (!kind.equals(lastBlockReason)) {
                 log.info("Strat6 — {} has edge {} but not quoting: {}", side.toUpperCase(), String.format("%.3f", edge), blocked);
             }
-            lastBlockReason = blocked;
+            lastBlockReason = kind;
             return false;
         }
         lastBlockReason = null;
