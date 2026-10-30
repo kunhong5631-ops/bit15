@@ -209,6 +209,66 @@ class ApplyStrat6Test {
     }
 
     @Test
+    void aCancelThatFailsWhileTheBuyIsStillRestingKeepsTrackingIt() {
+        noBook("0.80", "0.82");
+        when(orderExecutor.submitMaker(any(), any(), any(), anyInt(), any())).thenReturn(response(0, null, "buy-1"));
+        strat.evaluate();
+
+        spot(STRIKE); // edge gone
+        when(kalshiService.cancelOrder("buy-1", TICKER)).thenThrow(new RuntimeException("Cancel failed 4xx: not_found"));
+        when(kalshiService.getEventOrder("buy-1")).thenReturn(order("resting", 0, 6));
+        strat.evaluate();
+        strat.evaluate();
+        assertNotNull(field("entry"), "a buy that may still be resting must not be forgotten");
+        verify(orderExecutor, times(1)).submitMaker(any(), any(), eq("buy"), anyInt(), any()); // no second quote
+
+        doReturn(6.0).when(kalshiService).cancelOrder("buy-1", TICKER); // the retry goes through
+        when(kalshiService.getEventOrder("buy-1")).thenReturn(order("canceled", 0, 0));
+        ReflectionTestUtils.setField(field("entry"), "lastCancelMillis", 0L);
+        strat.evaluate();
+        assertNull(field("entry"));
+        assertNull(field("position"));
+    }
+
+    @Test
+    void aCancelThatFailsBecauseTheBuyFilledOpensThePosition() {
+        noBook("0.80", "0.82");
+        when(orderExecutor.submitMaker(any(), any(), eq("buy"), anyInt(), any())).thenReturn(response(0, null, "buy-1"));
+        when(orderExecutor.submitMaker(any(), any(), eq("sell"), anyInt(), any())).thenReturn(response(0, null, "exit-1"));
+        strat.evaluate();
+
+        spot(STRIKE); // edge gone, but the order already filled
+        when(kalshiService.cancelOrder("buy-1", TICKER)).thenThrow(new RuntimeException("Cancel failed 4xx: not_found"));
+        when(kalshiService.getEventOrder("buy-1")).thenReturn(order("executed", 6, 0));
+        strat.evaluate();
+
+        assertNull(field("entry"));
+        assertNotNull(field("position"), "the fill must be managed, not left unrecorded");
+        verify(orderExecutor).submitMaker(TICKER, "no", "sell", 6, d("0.85"));
+    }
+
+    @Test
+    void stopWaitsUntilTheMakerExitIsConfirmedCanceled() {
+        enterNoAt81();
+
+        spot(STRIKE + 200); // stop triggers
+        ReflectionTestUtils.setField(field("position"), "lastPollMillis", System.currentTimeMillis());
+        when(kalshiService.cancelOrder("exit-1", TICKER)).thenThrow(new RuntimeException("Cancel failed 4xx: not_found"));
+        when(kalshiService.getEventOrder("exit-1")).thenReturn(order("resting", 0, 6));
+        strat.evaluate();
+        verify(orderExecutor, never()).submit(any(), any(), eq("sell"), anyInt(), any(), any()); // could oversell
+
+        doReturn(6.0).when(kalshiService).cancelOrder("exit-1", TICKER);
+        when(kalshiService.getEventOrder("exit-1")).thenReturn(order("canceled", 0, 0));
+        when(orderExecutor.submit(eq(TICKER), eq("no"), eq("sell"), eq(6), any(), eq(OrderExecutor.IMMEDIATE_OR_CANCEL)))
+                .thenReturn(response(6, "0.2300", "sell-1"));
+        ReflectionTestUtils.setField(field("position"), "lastExitCancelMillis", 0L);
+        strat.evaluate();
+        verify(orderExecutor).submit(TICKER, "no", "sell", 6, d("0.77"), OrderExecutor.IMMEDIATE_OR_CANCEL);
+        assertNull(field("position"));
+    }
+
+    @Test
     void stopsOutWhenFairValueFalls() {
         enterNoAt81();
 

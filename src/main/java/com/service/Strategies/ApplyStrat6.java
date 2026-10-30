@@ -156,6 +156,10 @@ public class ApplyStrat6 {
         int filled;
         BigDecimal feesBooked = BigDecimal.ZERO;
         long lastPollMillis;
+        /** Why it's being canceled, once decided; kept until Kalshi confirms the order is done. */
+        String cancelWhy;
+        long lastCancelMillis;
+        boolean cancelUnconfirmedLogged;
 
         Entry(String ticker, String side, BigDecimal price, int count) {
             this.ticker = ticker;
@@ -182,6 +186,9 @@ public class ApplyStrat6 {
         long lastExitAttemptMillis;
         /** Taker exits are throttled so a failing stop can't flood the rate limit. */
         long nextTakerAttemptMillis;
+        /** Stop: the maker exit must be confirmed gone before selling the rest, or both could sell. */
+        long lastExitCancelMillis;
+        boolean exitCancelUnconfirmedLogged;
         int takerErrors;
         boolean holdLogged;
         double realizedPnl;
@@ -396,27 +403,37 @@ public class ApplyStrat6 {
             }
         } else if (pollDue(entry.lastPollMillis, entryMayHaveFilled(book))) {
             entry.lastPollMillis = System.currentTimeMillis();
-            resting = syncEntry();
+            String status = syncEntry();
+            resting = status == null || "resting".equals(status);
         }
         if (entry.filled >= entry.count || !resting) {
             finishEntry("filled " + entry.filled + "/" + entry.count);
             return;
         }
-        String cancelWhy = null;
-        double edge = edge(fairProb(entry.side, secondsLeft), entry.price);
-        if (secondsLeft < entryStopSecondsLeft) {
-            cancelWhy = "entry window over";
-        } else if (System.currentTimeMillis() - entry.placedAtMillis >= entryTimeoutSeconds * 1000) {
-            cancelWhy = "not filled in " + entryTimeoutSeconds + "s";
-        } else if (!(edge >= requiredEdge(entry.side) - cancelEdgeBuffer)) {
-            // The buffer keeps a small dip in fair value from cancelling and re-posting every few seconds
-            cancelWhy = "edge gone (" + String.format("%.3f", edge) + ")";
-        } else {
-            cancelWhy = brtiBlockReason(entry.side);
+        if (entry.cancelWhy == null) {
+            double edge = edge(fairProb(entry.side, secondsLeft), entry.price);
+            if (secondsLeft < entryStopSecondsLeft) {
+                entry.cancelWhy = "entry window over";
+            } else if (System.currentTimeMillis() - entry.placedAtMillis >= entryTimeoutSeconds * 1000) {
+                entry.cancelWhy = "not filled in " + entryTimeoutSeconds + "s";
+            } else if (!(edge >= requiredEdge(entry.side) - cancelEdgeBuffer)) {
+                // The buffer keeps a small dip in fair value from cancelling and re-posting every few seconds
+                entry.cancelWhy = "edge gone (" + String.format("%.3f", edge) + ")";
+            } else {
+                entry.cancelWhy = brtiBlockReason(entry.side);
+            }
         }
-        if (cancelWhy != null) {
-            cancelEntry();
-            finishEntry(cancelWhy);
+        if (entry.cancelWhy != null && System.currentTimeMillis() - entry.lastCancelMillis >= ORDER_POLL_MS) {
+            entry.lastCancelMillis = System.currentTimeMillis();
+            if (cancelEntry()) {
+                finishEntry(entry.cancelWhy);
+            } else if (!entry.cancelUnconfirmedLogged) {
+                // Never assume a failed cancel means canceled: the order may still be resting, or may have
+                // filled. Keep tracking it (no new quote meanwhile) and retry until Kalshi says which.
+                entry.cancelUnconfirmedLogged = true;
+                log.warn("Strat6 — maker buy {} x{} @ {} not confirmed canceled ({} filled so far) — still tracking it",
+                        entry.side, entry.count, entry.price, entry.filled);
+            }
         }
     }
 
@@ -443,11 +460,11 @@ public class ApplyStrat6 {
         return ask == null || ask.compareTo(position.target) > 0 || (bid != null && bid.compareTo(position.target) >= 0);
     }
 
-    /** Live: reads the resting buy and books new fills. Returns whether it's still resting. */
-    private boolean syncEntry() {
+    /** Live: reads the resting buy and books new fills. Returns its status ("resting", "canceled", "executed"), or null if unreadable. */
+    private String syncEntry() {
         Order order = readOrder(entry.orderId, entry.placedAtMillis);
         if (order == null) {
-            return true;
+            return null;
         }
         int filledTotal = (int) Math.round(Double.parseDouble(order.getFillCountFp()));
         BigDecimal feesTotal = order.getMakerFeesDollars() == null ? BigDecimal.ZERO : new BigDecimal(order.getMakerFeesDollars());
@@ -455,7 +472,7 @@ public class ApplyStrat6 {
             bookEntryFill(filledTotal - entry.filled, feesTotal.subtract(entry.feesBooked));
             entry.feesBooked = feesTotal;
         }
-        return "resting".equals(order.getStatus());
+        return order.getStatus();
     }
 
     private void bookEntryFill(int contracts, BigDecimal fee) {
@@ -465,17 +482,22 @@ public class ApplyStrat6 {
                 entry.side.toUpperCase(), entry.ticker, contracts, entry.price, entry.filled, entry.count);
     }
 
-    /** Live: cancels the resting buy, then counts any fills that raced the cancel. */
-    private void cancelEntry() {
+    /**
+     * Live: cancels the resting buy, then counts any fills that raced the cancel. Returns true only once
+     * Kalshi shows the order done (canceled or executed); a not_found cancel or an unreadable order is
+     * not proof of either, and has left orders resting (and later filling, unmanaged) before.
+     */
+    private boolean cancelEntry() {
         if (dryRun || entry.orderId == null) {
-            return;
+            return true;
         }
         try {
             kalshiService.cancelOrder(entry.orderId, entry.ticker);
         } catch (Exception e) {
             log.warn("Strat6 — cancel of maker buy {} failed: {}", entry.orderId, e.getMessage());
         }
-        syncEntry();
+        String status = syncEntry();
+        return status != null && !"resting".equals(status);
     }
 
     /** The buy is done (filled, canceled or gone): open the position from whatever filled. */
@@ -571,13 +593,27 @@ public class ApplyStrat6 {
             return;
         }
         if (position.exitOrderId != null) {
+            long now = System.currentTimeMillis();
+            if (now - position.lastExitCancelMillis < ORDER_POLL_MS) {
+                return;
+            }
+            position.lastExitCancelMillis = now;
             try {
                 kalshiService.cancelOrder(position.exitOrderId, position.ticker);
             } catch (Exception e) {
                 log.warn("Strat6 — cancel of maker exit {} failed: {}", position.exitOrderId, e.getMessage());
             }
-            syncMakerExit(); // count fills that raced the cancel before selling the rest
+            String status = syncMakerExit(); // count fills that raced the cancel before selling the rest
             if (position == null) {
+                return;
+            }
+            if (status == null || "resting".equals(status)) {
+                // A sell that may still be live plus a taker sell of the same contracts could sell more than
+                // we hold; retry the cancel next tick instead
+                if (!position.exitCancelUnconfirmedLogged) {
+                    position.exitCancelUnconfirmedLogged = true;
+                    log.warn("Strat6 — maker exit {} not confirmed canceled — not selling until it is", position.exitOrderId);
+                }
                 return;
             }
             position.exitOrderId = null;
@@ -588,12 +624,12 @@ public class ApplyStrat6 {
 
     /**
      * Reads the maker exit and books fills not yet counted (fill_count is the running total).
-     * Clears exitOrderId once nothing is resting.
+     * Clears exitOrderId once nothing is resting. Returns its status, or null if unreadable.
      */
-    private void syncMakerExit() {
+    private String syncMakerExit() {
         Order order = readOrder(position.exitOrderId, position.exitPlacedMillis);
         if (order == null) {
-            return;
+            return null;
         }
         int filledTotal = (int) Math.round(Double.parseDouble(order.getFillCountFp()));
         BigDecimal feesTotal = order.getMakerFeesDollars() == null ? BigDecimal.ZERO : new BigDecimal(order.getMakerFeesDollars());
@@ -608,6 +644,7 @@ public class ApplyStrat6 {
         if (position != null && !stillResting) {
             position.exitOrderId = null;
         }
+        return order.getStatus();
     }
 
     private void takerExit(BigDecimal limit, String why) {
@@ -679,9 +716,13 @@ public class ApplyStrat6 {
 
     private void onNewMarket(Market next) {
         if (entry != null) {
-            cancelEntry();
+            boolean confirmed = cancelEntry();
             Entry e = entry;
             entry = null;
+            if (!confirmed) {
+                log.warn("Strat6 — maker buy {} on {} never confirmed canceled ({} of {} filled as far as known) — check Kalshi for a position",
+                        e.orderId, e.ticker, e.filled, e.count);
+            }
             if (e.filled > 0) {
                 position = new Position(e.ticker, e.side, e.price, e.filled, e.price);
             }
