@@ -254,6 +254,20 @@ class ApplyStratTrendTest {
     }
 
     @Test
+    void noBuyInACalmMarketWhenAMinimumVolatilityIsSet() {
+        yesIsTheLongshot();
+        brtiMinute(STRIKE - 12, STRIKE - 4, 60);
+        ReflectionTestUtils.setField(strat, "minSigmaPerSecond", 5.0); // sigma here is $1.65/s
+        signal();
+        verifyNoBuy();
+
+        ReflectionTestUtils.setField(strat, "minSigmaPerSecond", 1.0);
+        ReflectionTestUtils.setField(strat, "bought", false);
+        signal();
+        verifyBuy("yes");
+    }
+
+    @Test
     void anUnfilledSignalIsRecordedAsMissed() {
         yesIsTheLongshot();
         brtiMinute(STRIKE - 12, STRIKE - 4, 60);

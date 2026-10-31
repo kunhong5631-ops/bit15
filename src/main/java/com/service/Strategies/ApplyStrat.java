@@ -85,6 +85,8 @@ public class ApplyStrat {
     private int minVolReturns;
     @Value("${strat.volMultiplier}")
     private double volMultiplier;
+    @Value("${strat.minSigmaPerSecond}")
+    private double minSigmaPerSecond;
     @Value("${strat.calibrationSecondsLeft}")
     private long[] calibrationSecondsLeft;
     // ─── State ────────────────────────────────────────────────────────────────
@@ -229,6 +231,12 @@ public class ApplyStrat {
         if (fv == null) {
             return;
         }
+        if (fv.sigma() < minSigmaPerSecond) {
+            // Only trade extreme (fast) markets: calm ones haven't paid
+            log.debug("Yolo skipped — {} sigma ${}/s below the ${}/s minimum", side, String.format("%.2f", fv.sigma()),
+                    minSigmaPerSecond);
+            return;
+        }
         double fair = side.equals("yes") ? fv.pYes() : 1 - fv.pYes();
         double edge = fair - ask.doubleValue() - TwapSettlementModel.takerFee(ask.doubleValue(), takerFeeRate);
         if (edge < minEdge) {
@@ -243,8 +251,8 @@ public class ApplyStrat {
         buy(currentMarket, side, (int) Math.floor(yoloPriceToSpend / PriceUtils.withSlippage(ask.doubleValue(), slippageCents)), ask);
     }
 
-    /** P(YES) and the inputs it came from, for the logs. */
-    private record FairValue(double pYes, String context) {}
+    /** P(YES), the BTC volatility it used ($/s), and the inputs it came from, for the logs. */
+    private record FairValue(double pYes, double sigma, String context) {}
 
     /**
      * P(YES) from TwapSettlementModel, or null without the data for it. Inside the final minute it uses
@@ -260,14 +268,14 @@ public class ApplyStrat {
         long msLeft = closeMs - System.currentTimeMillis();
         if (msLeft > TwapSettlementModel.WINDOW_TICKS * 1000L) {
             return new FairValue(TwapSettlementModel.probYesBeforeFinalMinute(spot, strike, sigma,
-                    (msLeft - TwapSettlementModel.WINDOW_TICKS * 1000L) / 1000.0),
+                    (msLeft - TwapSettlementModel.WINDOW_TICKS * 1000L) / 1000.0), sigma,
                     String.format("before final minute | sigma $%.2f/s", sigma));
         }
         BrtiIndexStream.FinalMinute fm = thisMarketsFinalMinute(closeMs);
         if (fm == null || fm.count() < 1) {
             return null;
         }
-        return new FairValue(TwapSettlementModel.probYes(fm.avg(), fm.count(), spot, strike, sigma),
+        return new FairValue(TwapSettlementModel.probYes(fm.avg(), fm.count(), spot, strike, sigma), sigma,
                 String.format("known %d/60 avg %.2f | need %.2f | sigma $%.2f/s", fm.count(), fm.avg(),
                         TwapSettlementModel.requiredRemainingAverage(fm.avg(), fm.count(), strike), sigma));
     }
