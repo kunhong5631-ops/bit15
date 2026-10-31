@@ -14,11 +14,11 @@
 
 .EXAMPLE
   powershell -File scripts/analyze-strat1-calibration.ps1
-  powershell -File scripts/analyze-strat1-calibration.ps1 -Checkpoints 120,30 -Stake 1
+  powershell -File scripts/analyze-strat1-calibration.ps1 -Checkpoints 180,120,30 -Stake 1
 #>
 param(
     [string]$LogDir = "logs/bit15-strat1",
-    [int[]]$Checkpoints = @(120, 30),
+    [int[]]$Checkpoints = @(180, 120, 30),
     [double]$Stake = 1.0
 )
 
