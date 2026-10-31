@@ -254,6 +254,18 @@ class ApplyStratTrendTest {
     }
 
     @Test
+    void anUnfilledSignalIsRecordedAsMissed() {
+        yesIsTheLongshot();
+        brtiMinute(STRIKE - 12, STRIKE - 4, 60);
+        CreateOrderV2Response noFill = new CreateOrderV2Response();
+        noFill.setFillCount("0.00");
+        when(orderExecutor.submit(any(), any(), any(), anyInt(), any(), any())).thenReturn(noFill);
+        signal();
+        verify(ledger).missed(eq("Strat1"), eq(TICKER), eq("yes"), anyInt(), eq(d("0.04")));
+        verify(ledger, never()).buy(any(), any(), any(), anyInt(), any(), any(), any());
+    }
+
+    @Test
     void aFailedOrderSkipsTheMarketWithoutThrowing() {
         yesIsTheLongshot();
         brtiMinute(STRIKE - 12, STRIKE - 4, 60);

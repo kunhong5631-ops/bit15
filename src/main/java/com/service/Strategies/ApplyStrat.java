@@ -369,6 +369,7 @@ public class ApplyStrat {
                 ? 0 : (int) Math.floor(Double.parseDouble(response.getFillCount()));
         if (filled == 0) {
             log.info("Strat1 — BUY {} x{} @ {} got no fill", side, count, price);
+            ledger.missed("Strat1", market.getTicker(), side, count, price); // books what it would have made
             return;
         }
         BigDecimal fillPrice = OrderExecutor.fillPrice(side, response);

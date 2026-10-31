@@ -34,6 +34,12 @@ import java.util.TreeMap;
  * Totals are rebuilt from the CSV on startup, so they survive container restarts and rebuilds.
  * Positions held to settlement are booked once Kalshi publishes the market's result.
  * Dry-run fills are tracked under their own "(dry run)" strategy name so they never mix with real money.
+ *
+ * Two kinds of "what if" rows are appended once a market's result is known, so exits and missed
+ * signals can be judged against what actually settled. Neither touches the real P&L:
+ *   if_held  a market a strategy sold out of early: whether holding would have won, and its pnl column
+ *            is how much more (or less) holding to settlement would have made than the actual exits
+ *   missed   a signal whose order didn't fill (missed()): its pnl column is what it would have made
  */
 @Slf4j
 @Service
@@ -42,6 +48,10 @@ public class TradeLedger {
     private static final ZoneId ET = ZoneId.of("America/New_York");
     /** Kalshi usually settles within a minute or two of close; give up on a result after this long. */
     private static final long SETTLEMENT_GIVE_UP_MS = 6 * 60 * 60 * 1000L;
+    static final String IF_HELD = "if_held";
+    static final String MISSED = "missed";
+    /** Don't ask for a what-if result sooner than this after the exit / missed order (the market is still open). */
+    long whatIfFirstCheckMs = 60_000;
 
     private final KalshiService kalshiService;
     private final Path tradesFile;
@@ -52,9 +62,26 @@ public class TradeLedger {
     private final Map<String, Stats> today = new TreeMap<>();
     private LocalDate todayDate = LocalDate.now(ET);
     private final List<Pending> pending = new ArrayList<>();
+    /** Early exits and missed orders waiting for their market's result, keyed by strategy|ticker|side|action. */
+    private final Map<String, WhatIf> whatIfs = new TreeMap<>();
 
     private record Pending(String strategy, String ticker, String side, int contracts, BigDecimal entryPrice,
                            long closeMs) {
+    }
+
+    /**
+     * if_held: `contracts` sold for `value` in total, exit "stop" if any of them was a stop.
+     * missed: `contracts` that would have cost `value`.
+     */
+    private record WhatIf(String action, String strategy, String ticker, String side, String exit, int contracts,
+                          BigDecimal value, long sinceMs) {
+        String key() {
+            return key(action, strategy, ticker, side);
+        }
+
+        static String key(String action, String strategy, String ticker, String side) {
+            return strategy + "|" + ticker + "|" + side + "|" + action;
+        }
     }
 
     static final class Stats {
@@ -68,8 +95,22 @@ public class TradeLedger {
         /** Exits (sells and settlements) that made / lost money. */
         int wins;
         int losses;
+        /** if_held: early exits by kind, how many holding would have reversed, and holding's extra P&L. */
+        int heldTakeProfits;
+        int heldTakeProfitsWouldLose;
+        int heldStops;
+        int heldStopsWouldWin;
+        BigDecimal heldExtra = BigDecimal.ZERO;
+        /** missed: unfilled signals, how many would have won, and what they would have made. */
+        int missed;
+        int missedWouldWin;
+        BigDecimal missedPnl = BigDecimal.ZERO;
 
-        void add(String action, int contracts, BigDecimal cash, BigDecimal fee, BigDecimal rowPnl) {
+        void add(String action, int contracts, BigDecimal cash, BigDecimal fee, BigDecimal rowPnl, String note) {
+            if (action.equals(IF_HELD) || action.equals(MISSED)) {
+                addWhatIf(action, rowPnl == null ? BigDecimal.ZERO : rowPnl, note == null ? "" : note);
+                return;
+            }
             fees = fees.add(fee);
             switch (action) {
                 case "buy" -> {
@@ -92,12 +133,41 @@ public class TradeLedger {
             }
         }
 
+        /** The note says whether holding won ("held WON") and, for if_held, which exit it was ("exit stop"). */
+        private void addWhatIf(String action, BigDecimal rowPnl, String note) {
+            boolean heldWon = note.contains("held WON");
+            if (action.equals(MISSED)) {
+                missed++;
+                missedWouldWin += heldWon ? 1 : 0;
+                missedPnl = missedPnl.add(rowPnl);
+                return;
+            }
+            heldExtra = heldExtra.add(rowPnl);
+            if (note.contains("exit stop")) {
+                heldStops++;
+                heldStopsWouldWin += heldWon ? 1 : 0;
+            } else if (note.contains("exit take profit")) {
+                heldTakeProfits++;
+                heldTakeProfitsWouldLose += heldWon ? 0 : 1;
+            }
+        }
+
         String format(String label) {
             int exits = wins + losses;
-            return String.format("  %-6s buys %4d | contracts %5d | bought $%9.2f | sold $%9.2f | settled $%9.2f | "
+            String line = String.format("  %-6s buys %4d | contracts %5d | bought $%9.2f | sold $%9.2f | settled $%9.2f | "
                             + "P&L $%+9.2f | fees $%7.2f | net $%+9.2f | wins %d/%d (%s)",
                     label, buys, contractsBought, boughtValue, soldValue, settledValue, pnl, fees,
                     pnl.subtract(fees), wins, exits, exits == 0 ? "-" : String.format("%.0f%%", 100.0 * wins / exits));
+            if (heldTakeProfits + heldStops > 0) {
+                line += String.format("%n         if held: take-profits %d (%d would have lost) | stops %d (%d would have won)"
+                                + " | holding instead of exiting: $%+.2f",
+                        heldTakeProfits, heldTakeProfitsWouldLose, heldStops, heldStopsWouldWin, heldExtra);
+            }
+            if (missed > 0) {
+                line += String.format("%n         missed (no fill): %d (%d would have won) | if they had filled: $%+.2f",
+                        missed, missedWouldWin, missedPnl);
+            }
+            return line;
         }
     }
 
@@ -141,6 +211,34 @@ public class TradeLedger {
         BigDecimal n = BigDecimal.valueOf(contracts);
         write(strategy, ticker, side, "sell", contracts, price, price.multiply(n), fee,
                 price.subtract(entryPrice).multiply(n), note);
+        addWhatIf(IF_HELD, strategy, ticker, side, exitKind(note), contracts, price.multiply(n), System.currentTimeMillis());
+    }
+
+    /**
+     * A signal whose order got no fill: `contracts` at `price`. Once the market settles a "missed" row
+     * records what it would have made — nothing is bought, and the real P&L is unaffected.
+     */
+    public synchronized void missed(String strategy, String ticker, String side, int contracts, BigDecimal price) {
+        if (contracts <= 0) {
+            return;
+        }
+        addWhatIf(MISSED, strategy, ticker, side, "", contracts, price.multiply(BigDecimal.valueOf(contracts)),
+                System.currentTimeMillis());
+    }
+
+    private static String exitKind(String note) {
+        String n = note == null ? "" : note.toLowerCase();
+        return n.startsWith("stop") ? "stop" : n.startsWith("take profit") ? "take profit" : "other";
+    }
+
+    /** Adds to the market's pending what-if; several sells of one position add up (a stop anywhere makes it a stop). */
+    private void addWhatIf(String action, String strategy, String ticker, String side, String exit, int contracts,
+                           BigDecimal value, long sinceMs) {
+        whatIfs.merge(WhatIf.key(action, strategy, ticker, side),
+                new WhatIf(action, strategy, ticker, side, exit, contracts, value, sinceMs),
+                (a, b) -> new WhatIf(action, strategy, ticker, side,
+                        a.exit().equals("stop") || b.exit().equals("stop") ? "stop" : b.exit(),
+                        a.contracts() + b.contracts(), a.value().add(b.value()), b.sinceMs()));
     }
 
     /** Contracts left to expire: booked at $1 or $0 once Kalshi publishes the result. */
@@ -156,24 +254,59 @@ public class TradeLedger {
     @Scheduled(fixedDelay = 30_000, initialDelay = 30_000)
     public synchronized void checkSettlements() {
         long now = System.currentTimeMillis();
+        Map<String, String> results = new TreeMap<>(); // one lookup per market per pass
         for (Iterator<Pending> it = pending.iterator(); it.hasNext(); ) {
             Pending p = it.next();
             if (now < p.closeMs() + 30_000) {
                 continue;
             }
-            String result = marketResult(p.ticker());
+            String result = results.computeIfAbsent(p.ticker(), this::marketResultOrEmpty);
             if ("yes".equals(result) || "no".equals(result)) {
+                it.remove(); // before write(), so the stats it rewrites don't still count this as waiting
                 BigDecimal payout = result.equals(p.side()) ? BigDecimal.ONE : BigDecimal.ZERO;
                 BigDecimal n = BigDecimal.valueOf(p.contracts());
                 write(p.strategy(), p.ticker(), p.side(), "settle", p.contracts(), payout, payout.multiply(n),
                         BigDecimal.ZERO, payout.subtract(p.entryPrice()).multiply(n), "result " + result);
-                it.remove();
             } else if (now > p.closeMs() + SETTLEMENT_GIVE_UP_MS) {
                 log.warn("Ledger — no result for {} after 6h, not booking {} x{} {}",
                         p.ticker(), p.strategy(), p.contracts(), p.side());
                 it.remove();
             }
         }
+        for (Iterator<WhatIf> it = whatIfs.values().iterator(); it.hasNext(); ) {
+            WhatIf w = it.next();
+            if (now < w.sinceMs() + whatIfFirstCheckMs) {
+                continue;
+            }
+            String result = results.computeIfAbsent(w.ticker(), this::marketResultOrEmpty);
+            if ("yes".equals(result) || "no".equals(result)) {
+                it.remove();
+                writeWhatIf(w, result);
+            } else if (now > w.sinceMs() + SETTLEMENT_GIVE_UP_MS) {
+                it.remove();
+            }
+        }
+    }
+
+    /**
+     * if_held: holding pays $1 or $0 per contract sold; pnl = that minus what the exits actually got.
+     * missed: pnl = the payout minus what the order would have cost.
+     */
+    private void writeWhatIf(WhatIf w, String result) {
+        boolean won = result.equals(w.side());
+        BigDecimal payout = won ? BigDecimal.ONE : BigDecimal.ZERO;
+        BigDecimal pnl = payout.multiply(BigDecimal.valueOf(w.contracts())).subtract(w.value());
+        String note = w.action().equals(IF_HELD)
+                ? String.format("result %s | exit %s | held %s | holding instead: $%s", result, w.exit(),
+                won ? "WON" : "LOST", plain(pnl))
+                : String.format("result %s | no fill | held %s | if filled: $%s", result, won ? "WON" : "LOST", plain(pnl));
+        write(w.strategy(), w.ticker(), w.side(), w.action(), w.contracts(), payout, BigDecimal.ZERO, BigDecimal.ZERO,
+                pnl, note);
+    }
+
+    private String marketResultOrEmpty(String ticker) {
+        String result = marketResult(ticker);
+        return result == null ? "" : result;
     }
 
     private String marketResult(String ticker) {
@@ -208,7 +341,7 @@ public class TradeLedger {
         } catch (IOException e) {
             log.error("Ledger — could not append to {}: {}", tradesFile, e.toString());
         }
-        apply(strategy, action, contracts, cash, fee, pnl, LocalDate.now(ET));
+        apply(strategy, action, contracts, cash, fee, pnl, note, LocalDate.now(ET));
         Stats s = allTime.get(strategy);
         log.info("Ledger — {} {} {} x{} @ {}{} | {} all-time P&L ${} net of fees", strategy, action.toUpperCase(),
                 side, contracts, plain(price), pnl == null ? "" : " (P&L $" + plain(pnl) + ")", strategy,
@@ -217,11 +350,11 @@ public class TradeLedger {
     }
 
     private void apply(String strategy, String action, int contracts, BigDecimal cash, BigDecimal fee,
-                       BigDecimal pnl, LocalDate date) {
-        allTime.computeIfAbsent(strategy, k -> new Stats()).add(action, contracts, cash, fee, pnl);
+                       BigDecimal pnl, String note, LocalDate date) {
+        allTime.computeIfAbsent(strategy, k -> new Stats()).add(action, contracts, cash, fee, pnl, note);
         rollDay();
         if (date.equals(todayDate)) {
-            today.computeIfAbsent(strategy, k -> new Stats()).add(action, contracts, cash, fee, pnl);
+            today.computeIfAbsent(strategy, k -> new Stats()).add(action, contracts, cash, fee, pnl, note);
         }
     }
 
@@ -263,16 +396,28 @@ public class TradeLedger {
         }
         try {
             List<String> lines = Files.readAllLines(tradesFile, StandardCharsets.UTF_8);
+            long cutoff = System.currentTimeMillis() - SETTLEMENT_GIVE_UP_MS;
             for (String line : lines) {
                 if (line.isBlank() || line.startsWith("time,")) {
                     continue;
                 }
                 String[] c = line.split(",", 11);
-                LocalDate date = OffsetDateTime.parse(c[0]).atZoneSameInstant(ET).toLocalDate();
-                apply(c[1], c[4], Integer.parseInt(c[5]), new BigDecimal(c[7]), new BigDecimal(c[8]),
-                        c[9].isEmpty() ? null : new BigDecimal(c[9]), date);
+                OffsetDateTime time = OffsetDateTime.parse(c[0]);
+                String action = c[4];
+                String note = c.length > 10 ? c[10].replaceAll("^\"|\"$", "") : "";
+                apply(c[1], action, Integer.parseInt(c[5]), new BigDecimal(c[7]), new BigDecimal(c[8]),
+                        c[9].isEmpty() ? null : new BigDecimal(c[9]), note, time.atZoneSameInstant(ET).toLocalDate());
+                // Re-arm what-ifs still waiting for a result when the container stopped
+                if (action.equals("sell") && time.toInstant().toEpochMilli() > cutoff) {
+                    BigDecimal n = new BigDecimal(c[5]);
+                    addWhatIf(IF_HELD, c[1], c[2], c[3], exitKind(note), n.intValue(), new BigDecimal(c[6]).multiply(n),
+                            time.toInstant().toEpochMilli());
+                } else if (action.equals(IF_HELD) || action.equals(MISSED)) {
+                    whatIfs.remove(WhatIf.key(action, c[1], c[2], c[3]));
+                }
             }
-            log.info("Ledger — loaded {} rows from {}", lines.size() - 1, tradesFile);
+            log.info("Ledger — loaded {} rows from {}{}", lines.size() - 1, tradesFile,
+                    whatIfs.isEmpty() ? "" : " (" + whatIfs.size() + " what-if result(s) still to check)");
         } catch (Exception e) {
             log.error("Ledger — could not read {}, stats start from zero: {}", tradesFile, e.toString());
         }
