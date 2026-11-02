@@ -79,8 +79,10 @@ class ApplyStratTrendTest {
         ReflectionTestUtils.invokeMethod(strat, "onSignal", "");
     }
 
+    /** The IOC limit sits between the 0.04 ask and the 20x cap (below 0.05). */
     private void verifyBuy(String side) {
-        verify(orderExecutor).submit(eq(TICKER), eq(side), eq("buy"), anyInt(), eq(d("0.04")),
+        verify(orderExecutor).submit(eq(TICKER), eq(side), eq("buy"), anyInt(),
+                argThat(p -> p.compareTo(d("0.04")) >= 0 && p.compareTo(d("0.05")) < 0),
                 eq(OrderExecutor.IMMEDIATE_OR_CANCEL));
     }
 
@@ -268,6 +270,24 @@ class ApplyStratTrendTest {
     }
 
     @Test
+    void limitIsTheHighestPriceThatStillPaysTheMultiplier() {
+        // 30x cap = below 3.33c; fair 16% leaves plenty of edge, so the cap binds: 3.3c on the 0.1c grid
+        assertEquals(d("0.033"), ApplyStrat.limitPrice(d("0.021"), 0.16, 30, 0.02, 0.07));
+    }
+
+    @Test
+    void limitIsTheHighestPriceThatStillKeepsTheEdge() {
+        // fair 6%: 3.7c leaves 6 - 3.7 - fee(0.25) = 2.05c >= 2c, 3.8c doesn't
+        assertEquals(d("0.037"), ApplyStrat.limitPrice(d("0.021"), 0.06, 10, 0.02, 0.07));
+    }
+
+    @Test
+    void limitUsesWholeCentsFromTenCentsAndNeverGoesBelowTheAsk() {
+        assertEquals(d("0.24"), ApplyStrat.limitPrice(d("0.14"), 0.50, 4, 0.02, 0.07)); // 4x cap: below 25c
+        assertEquals(d("0.021"), ApplyStrat.limitPrice(d("0.021"), 0.04, 30, 0.02, 0.07)); // no room above the ask
+    }
+
+    @Test
     void anUnfilledSignalIsRecordedAsMissed() {
         yesIsTheLongshot();
         brtiMinute(STRIKE - 12, STRIKE - 4, 60);
@@ -275,7 +295,7 @@ class ApplyStratTrendTest {
         noFill.setFillCount("0.00");
         when(orderExecutor.submit(any(), any(), any(), anyInt(), any(), any())).thenReturn(noFill);
         signal();
-        verify(ledger).missed(eq("Strat1"), eq(TICKER), eq("yes"), anyInt(), eq(d("0.04")));
+        verify(ledger).missed(eq("Strat1"), eq(TICKER), eq("yes"), anyInt(), any());
         verify(ledger, never()).buy(any(), any(), any(), anyInt(), any(), any(), any());
     }
 

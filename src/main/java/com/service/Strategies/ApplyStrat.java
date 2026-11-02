@@ -244,11 +244,33 @@ public class ApplyStrat {
                     String.format("%.4f", fair), ask, String.format("%.4f", edge), minEdge);
             return;
         }
-        log.info("Yolo — BUY {} | delta: {} | trend {} toward {} | ask: {} ({}x) | fair {} (edge {}) | {} | {}",
+        BigDecimal limit = limitPrice(ask, fair, yoloMultiplier, minEdge, takerFeeRate);
+        log.info("Yolo — BUY {} | delta: {} | trend {} toward {} | ask: {} ({}x) -> limit {} | fair {} (edge {}) | {} | {}",
                 side, String.format("%.2f", priceDelta), trendText, side.toUpperCase(), ask,
-                String.format("%.1f", payoutRatio(ask.doubleValue())), String.format("%.4f", fair),
+                String.format("%.1f", payoutRatio(ask.doubleValue())), limit, String.format("%.4f", fair),
                 String.format("%.4f", edge), fv.context(), book);
-        buy(currentMarket, side, (int) Math.floor(yoloPriceToSpend / PriceUtils.withSlippage(ask.doubleValue(), slippageCents)), ask);
+        buy(currentMarket, side, (int) Math.floor(yoloPriceToSpend / PriceUtils.withSlippage(limit.doubleValue(), slippageCents)), limit);
+    }
+
+    /**
+     * The IOC limit: the highest price that still passes every buy check — pays more than `multiplier`
+     * and keeps `minEdge` after the taker fee — on Kalshi's grid (0.1c steps below 10c, whole cents
+     * above), never below the ask. A longshot's ask often moves in the 0.2s the order takes to arrive;
+     * at exactly the ask seen, those signals got no fill (Oct 31 21:30 would have paid +$66.72).
+     */
+    static BigDecimal limitPrice(BigDecimal ask, double fair, double multiplier, double minEdge, double feeRate) {
+        int askMilli = ask.movePointRight(3).setScale(0, RoundingMode.CEILING).intValueExact();
+        int capMilli = (int) Math.ceil(1000 / multiplier) - 1; // payout must stay strictly above the multiplier
+        for (int milli = capMilli; milli > askMilli; milli--) {
+            if (milli >= 100 && milli % 10 != 0) {
+                continue; // whole cents only from 10c up
+            }
+            double p = milli / 1000.0;
+            if (fair - p - TwapSettlementModel.takerFee(p, feeRate) >= minEdge) {
+                return milli >= 100 ? BigDecimal.valueOf(milli / 10, 2) : BigDecimal.valueOf(milli, 3);
+            }
+        }
+        return ask;
     }
 
     /** P(YES), the BTC volatility it used ($/s), and the inputs it came from, for the logs. */
