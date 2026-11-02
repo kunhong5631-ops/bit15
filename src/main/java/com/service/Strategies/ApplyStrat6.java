@@ -105,6 +105,8 @@ public class ApplyStrat6 {
     private double takeProfit;
     @Value("${strat6.stopLoss}")
     private double stopLoss;
+    @Value("${strat6.stopPrice}")
+    private double stopPrice;
     @Value("${strat6.stopSlippage}")
     private double stopSlippage;
     @Value("${strat6.exitBySecondsLeft}")
@@ -205,9 +207,10 @@ public class ApplyStrat6 {
     @PostConstruct
     public void start() {
         log.info("ApplyStrat6 (favorite maker) {} | favorite ask {}-{} | edge >= {} (+{} for YES) after {} maker fee | "
-                        + "entries {}s -> {}s before close | exit +{} as maker, stop at fair <= entry - {} | {} | ${}/trade",
+                        + "entries {}s -> {}s before close | exit +{} as maker, stop {} | {} | ${}/trade",
                 dryRun ? "DRY RUN — no orders" : "LIVE", minPrice, maxPrice, minEdge, yesExtraEdge, makerFeeRate,
-                entryStartSecondsLeft, entryStopSecondsLeft, takeProfit, stopLoss,
+                entryStartSecondsLeft, entryStopSecondsLeft, takeProfit,
+                stopPrice > 0 ? "when the bid falls to " + stopPrice : "at fair <= entry - " + stopLoss,
                 holdToSettlement ? "else hold to settlement" : "else sell " + exitBySecondsLeft + "s before close",
                 dollarsPerTrade);
         strategyThread = Schedulers.newBoundedElastic(1, Integer.MAX_VALUE, "strat6");
@@ -562,8 +565,15 @@ public class ApplyStrat6 {
         } else if (System.currentTimeMillis() - position.lastExitAttemptMillis >= 5_000) {
             placeMakerExit();
         }
-        // In the final minute the pre-final-minute fair value no longer applies; the stop only runs before it
-        if (secondsLeft > TwapSettlementModel.WINDOW_TICKS) {
+        if (stopPrice > 0) {
+            // Price stop: Kalshi has no stop orders (a resting sell below the bid fills at once), so watch the
+            // bid and sell when it reaches stopPrice. Runs into the final minute: it's the price, not the model
+            if (bid != null && bid.doubleValue() <= stopPrice) {
+                stopOut(bid, secondsLeft, "bid fell to " + bid);
+                return;
+            }
+        } else if (secondsLeft > TwapSettlementModel.WINDOW_TICKS) {
+            // In the final minute the pre-final-minute fair value no longer applies; the stop only runs before it
             double fair = fairProb(position.side, secondsLeft);
             if (fair <= position.entryPrice.doubleValue() - stopLoss) {
                 stopOut(bid, secondsLeft, "fair value fell to " + String.format("%.3f", fair));

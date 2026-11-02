@@ -269,6 +269,37 @@ class ApplyStrat6Test {
     }
 
     @Test
+    void priceStopSellsOnceTheBidFallsToTheStopPrice() {
+        ReflectionTestUtils.setField(strat, "stopPrice", 0.50);
+        enterNoAt81();
+
+        noBook("0.55", "0.57"); // falling, but above the stop price
+        ReflectionTestUtils.setField(field("position"), "lastPollMillis", System.currentTimeMillis());
+        strat.evaluate();
+        verify(kalshiService, never()).cancelOrder(any(), any());
+
+        noBook("0.50", "0.52"); // bid reached 0.50
+        when(kalshiService.getEventOrder("exit-1")).thenReturn(order("canceled", 0, 0));
+        when(orderExecutor.submit(eq(TICKER), eq("no"), eq("sell"), eq(6), any(), eq(OrderExecutor.IMMEDIATE_OR_CANCEL)))
+                .thenReturn(response(6, "0.5000", "sell-1")); // NO sold at 0.50
+        strat.evaluate();
+        verify(kalshiService).cancelOrder("exit-1", TICKER);
+        verify(orderExecutor).submit(TICKER, "no", "sell", 6, d("0.47"), OrderExecutor.IMMEDIATE_OR_CANCEL); // bid - 0.03
+        assertNull(field("position"));
+    }
+
+    @Test
+    void priceStopIgnoresTheFairValueStop() {
+        ReflectionTestUtils.setField(strat, "stopPrice", 0.50);
+        enterNoAt81();
+        spot(STRIKE + 200); // fair value collapses, but the bid (0.80 book) is far above 0.50
+        ReflectionTestUtils.setField(field("position"), "lastPollMillis", System.currentTimeMillis());
+        strat.evaluate();
+        verify(kalshiService, never()).cancelOrder(any(), any());
+        assertNotNull(field("position"));
+    }
+
+    @Test
     void stopsOutWhenFairValueFalls() {
         enterNoAt81();
 
