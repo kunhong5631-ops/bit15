@@ -107,6 +107,8 @@ public class ApplyStrat6 {
     private double stopLoss;
     @Value("${strat6.stopPrice}")
     private double stopPrice;
+    @Value("${strat6.skipMarketsAfterStop}")
+    private int skipMarketsAfterStop;
     @Value("${strat6.stopSlippage}")
     private double stopSlippage;
     @Value("${strat6.exitBySecondsLeft}")
@@ -137,6 +139,8 @@ public class ApplyStrat6 {
     private OffsetDateTime closeTime;
     /** A position was opened this market — no more entries. */
     private boolean doneThisMarket;
+    /** Markets still to sit out after a losing trade (a stop is followed by another one more often than not). */
+    private int marketsToSkip;
     private long cooldownUntilMillis;
     /** Resting maker buy, or null. */
     private Entry entry;
@@ -699,6 +703,11 @@ public class ApplyStrat6 {
         if (position.remaining <= 0) {
             log.info("Strat6 — TRADE DONE {} | total P&L ${} before fees", position.ticker,
                     String.format("%+.2f", position.realizedPnl));
+            if (position.realizedPnl < 0 && skipMarketsAfterStop > 0) {
+                // The market after a stop stopped out 31% of the time vs 23-24% overall (Oct 27 - Nov 2)
+                marketsToSkip = skipMarketsAfterStop;
+                log.info("Strat6 — losing trade: sitting out the next {} market(s)", skipMarketsAfterStop);
+            }
             position = null;
         }
     }
@@ -754,5 +763,10 @@ public class ApplyStrat6 {
         closeTime = next.getClose_time();
         doneThisMarket = false;
         cooldownUntilMillis = 0;
+        if (marketsToSkip > 0) {
+            marketsToSkip--;
+            doneThisMarket = true;
+            log.info("Strat6 — skipping {} after a losing trade ({} more to skip)", ticker, marketsToSkip);
+        }
     }
 }

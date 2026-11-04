@@ -299,6 +299,41 @@ class ApplyStrat6Test {
         assertNotNull(field("position"));
     }
 
+    private void rollTo(String nextTicker) {
+        Market next = new Market();
+        next.setTicker(nextTicker);
+        next.setFloor_strike(STRIKE);
+        next.setClose_time(OffsetDateTime.now().plusMinutes(8));
+        FifteenMinMarketTracker tracker = (FifteenMinMarketTracker) ReflectionTestUtils.getField(strat, "marketTracker");
+        KalshiOrderBookStream bookStream = (KalshiOrderBookStream) ReflectionTestUtils.getField(strat, "bookStream");
+        when(tracker.current()).thenReturn(next);
+        when(bookStream.getBook(nextTicker)).thenAnswer(inv -> book);
+    }
+
+    @Test
+    void sitsOutTheMarketAfterALosingTrade() {
+        ReflectionTestUtils.setField(strat, "skipMarketsAfterStop", 1);
+        enterNoAt81();
+        spot(STRIKE + 200); // stop
+        ReflectionTestUtils.setField(field("position"), "lastPollMillis", System.currentTimeMillis());
+        when(kalshiService.getEventOrder("exit-1")).thenReturn(order("canceled", 0, 0));
+        when(orderExecutor.submit(eq(TICKER), eq("no"), eq("sell"), eq(6), any(), eq(OrderExecutor.IMMEDIATE_OR_CANCEL)))
+                .thenReturn(response(6, "0.2300", "sell-1"));
+        strat.evaluate();
+        assertNull(field("position"));
+
+        spot(STRIKE - 300); // edge is back
+        noBook("0.80", "0.82");
+        rollTo("KXBTC15M-NEXT1");
+        strat.evaluate();
+        verify(orderExecutor, never()).submitMaker(eq("KXBTC15M-NEXT1"), any(), eq("buy"), anyInt(), any());
+
+        when(orderExecutor.submitMaker(eq("KXBTC15M-NEXT2"), any(), eq("buy"), anyInt(), any())).thenReturn(response(0, null, "buy-2"));
+        rollTo("KXBTC15M-NEXT2");
+        strat.evaluate();
+        verify(orderExecutor).submitMaker(eq("KXBTC15M-NEXT2"), eq("no"), eq("buy"), anyInt(), any());
+    }
+
     @Test
     void stopsOutWhenFairValueFalls() {
         enterNoAt81();
