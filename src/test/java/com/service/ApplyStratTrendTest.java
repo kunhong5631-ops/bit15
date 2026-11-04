@@ -122,6 +122,7 @@ class ApplyStratTrendTest {
         ReflectionTestUtils.setField(strat, "minVolReturns", 120);
         ReflectionTestUtils.setField(strat, "volMultiplier", 1.1);
         ReflectionTestUtils.setField(strat, "calibrationSecondsLeft", new long[0]);
+        ReflectionTestUtils.setField(strat, "maxAttemptsPerMarket", 1); // retries tested on their own
     }
 
     @Test
@@ -272,19 +273,67 @@ class ApplyStratTrendTest {
     @Test
     void limitIsTheHighestPriceThatStillPaysTheMultiplier() {
         // 30x cap = below 3.33c; fair 16% leaves plenty of edge, so the cap binds: 3.3c on the 0.1c grid
-        assertEquals(d("0.033"), ApplyStrat.limitPrice(d("0.021"), 0.16, 30, 0.02, 0.07));
+        assertEquals(d("0.033"), ApplyStrat.limitPrice(d("0.021"), 0.16, 30, 0.02, 0.07, 0));
     }
 
     @Test
     void limitIsTheHighestPriceThatStillKeepsTheEdge() {
         // fair 6%: 3.7c leaves 6 - 3.7 - fee(0.25) = 2.05c >= 2c, 3.8c doesn't
-        assertEquals(d("0.037"), ApplyStrat.limitPrice(d("0.021"), 0.06, 10, 0.02, 0.07));
+        assertEquals(d("0.037"), ApplyStrat.limitPrice(d("0.021"), 0.06, 10, 0.02, 0.07, 0));
     }
 
     @Test
     void limitUsesWholeCentsFromTenCentsAndNeverGoesBelowTheAsk() {
-        assertEquals(d("0.24"), ApplyStrat.limitPrice(d("0.14"), 0.50, 4, 0.02, 0.07)); // 4x cap: below 25c
-        assertEquals(d("0.021"), ApplyStrat.limitPrice(d("0.021"), 0.04, 30, 0.02, 0.07)); // no room above the ask
+        assertEquals(d("0.24"), ApplyStrat.limitPrice(d("0.14"), 0.50, 4, 0.02, 0.07, 0)); // 4x cap: below 25c
+        assertEquals(d("0.021"), ApplyStrat.limitPrice(d("0.021"), 0.04, 30, 0.02, 0.07, 0)); // no room above the ask
+    }
+
+    @Test
+    void limitCanChaseAboveTheMultiplierPriceWhileTheEdgeHolds() {
+        // ask 3.3c right under the 30x price (3.33c): with a 1c chase the order may pay up to 4.3c
+        assertEquals(d("0.043"), ApplyStrat.limitPrice(d("0.033"), 0.16, 30, 0.02, 0.07, 0.01));
+        // ...but never past the edge: fair 6% allows at most 3.7c
+        assertEquals(d("0.037"), ApplyStrat.limitPrice(d("0.033"), 0.06, 30, 0.02, 0.07, 0.01));
+        // ask 24c at 4x (no room under 25c): chase to 25c
+        assertEquals(d("0.25"), ApplyStrat.limitPrice(d("0.24"), 0.50, 4, 0.02, 0.07, 0.01));
+    }
+
+    @Test
+    void aNoFillIsRetriedAndOnlyTheLastFailureIsBookedAsMissed() {
+        ReflectionTestUtils.setField(strat, "maxAttemptsPerMarket", 3);
+        ReflectionTestUtils.setField(strat, "retryDelayMs", 0L);
+        yesIsTheLongshot();
+        brtiMinute(STRIKE - 12, STRIKE - 4, 60);
+        CreateOrderV2Response noFill = new CreateOrderV2Response();
+        noFill.setFillCount("0.00");
+        when(orderExecutor.submit(any(), any(), any(), anyInt(), any(), any())).thenReturn(noFill);
+        signal();
+        signal();
+        verify(ledger, never()).missed(any(), any(), any(), anyInt(), any());
+        signal();
+        signal(); // no 4th attempt
+        verify(orderExecutor, times(3)).submit(any(), any(), any(), anyInt(), any(), any());
+        verify(ledger, times(1)).missed(eq("Strat1"), eq(TICKER), eq("yes"), anyInt(), any());
+    }
+
+    @Test
+    void aRetryThatFillsIsBookedAsABuy() {
+        ReflectionTestUtils.setField(strat, "maxAttemptsPerMarket", 3);
+        ReflectionTestUtils.setField(strat, "retryDelayMs", 0L);
+        yesIsTheLongshot();
+        brtiMinute(STRIKE - 12, STRIKE - 4, 60);
+        CreateOrderV2Response noFill = new CreateOrderV2Response();
+        noFill.setFillCount("0.00");
+        CreateOrderV2Response fill = new CreateOrderV2Response();
+        fill.setFillCount("20.00");
+        fill.setAverageFillPrice("0.0410");
+        when(orderExecutor.submit(any(), any(), any(), anyInt(), any(), any())).thenReturn(noFill, fill);
+        signal();
+        signal();
+        signal(); // already bought: no more orders
+        verify(orderExecutor, times(2)).submit(any(), any(), any(), anyInt(), any(), any());
+        verify(ledger).buy(eq("Strat1"), eq(TICKER), eq("yes"), eq(20), any(), any(), eq("yolo"));
+        verify(ledger, never()).missed(any(), any(), any(), anyInt(), any());
     }
 
     @Test

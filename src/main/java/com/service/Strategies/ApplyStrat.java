@@ -87,12 +87,21 @@ public class ApplyStrat {
     private double volMultiplier;
     @Value("${strat.minSigmaPerSecond}")
     private double minSigmaPerSecond;
+    @Value("${strat.maxChaseCents}")
+    private double maxChaseCents;
+    @Value("${strat.maxAttemptsPerMarket}")
+    private int maxAttemptsPerMarket;
+    @Value("${strat.retryDelayMs}")
+    private long retryDelayMs;
     @Value("${strat.calibrationSecondsLeft}")
     private long[] calibrationSecondsLeft;
     // ─── State ────────────────────────────────────────────────────────────────
     private volatile Market currentMarket;
     /** One buy attempt per market, whether it filled, missed or failed. */
     private volatile boolean bought = false;
+    /** IOC attempts this market, and when the next one may go out after a no-fill. */
+    private int attempts;
+    private long nextAttemptMillis;
     /** BRTI ticks older than maxPriceAgeSeconds aren't traded on (feed died). */
     private boolean warnedStalePrice;
     /** The side bought this market, and the contracts / cost written to the trade ledger. */
@@ -160,7 +169,7 @@ public class ApplyStrat {
             log.info("Yolo window open — {}s left | strike ${} | BRTI {} | {}",
                     secondsLeft, strike, spot == null ? "not received yet" : "$" + spot.value(), book);
         }
-        if (spot == null || strike == null || book == null || bought) {
+        if (spot == null || strike == null || book == null || bought || System.currentTimeMillis() < nextAttemptMillis) {
             return;
         }
         long priceAgeMs = System.currentTimeMillis() - spot.timeMs();
@@ -185,6 +194,8 @@ public class ApplyStrat {
             holdToSettlement(currentMarket);
         }
         bought = false;
+        attempts = 0;
+        nextAttemptMillis = 0;
         windowOpenLogged = false;
         calibrations.clear();
         resultLogged = false;
@@ -244,23 +255,27 @@ public class ApplyStrat {
                     String.format("%.4f", fair), ask, String.format("%.4f", edge), minEdge);
             return;
         }
-        BigDecimal limit = limitPrice(ask, fair, yoloMultiplier, minEdge, takerFeeRate);
-        log.info("Yolo — BUY {} | delta: {} | trend {} toward {} | ask: {} ({}x) -> limit {} | fair {} (edge {}) | {} | {}",
-                side, String.format("%.2f", priceDelta), trendText, side.toUpperCase(), ask,
+        BigDecimal limit = limitPrice(ask, fair, yoloMultiplier, minEdge, takerFeeRate, maxChaseCents);
+        BigDecimal askSize = side.equals("yes") ? book.yesAskSize() : book.noAskSize();
+        log.info("Yolo — BUY {} | delta: {} | trend {} toward {} | ask: {} x{} ({}x) -> limit {} | fair {} (edge {}) | attempt {}/{} | {} | {}",
+                side, String.format("%.2f", priceDelta), trendText, side.toUpperCase(), ask, askSize.stripTrailingZeros().toPlainString(),
                 String.format("%.1f", payoutRatio(ask.doubleValue())), limit, String.format("%.4f", fair),
-                String.format("%.4f", edge), fv.context(), book);
+                String.format("%.4f", edge), attempts + 1, maxAttemptsPerMarket, fv.context(), book);
         buy(currentMarket, side, (int) Math.floor(yoloPriceToSpend / PriceUtils.withSlippage(limit.doubleValue(), slippageCents)), limit);
     }
 
     /**
-     * The IOC limit: the highest price that still passes every buy check — pays more than `multiplier`
-     * and keeps `minEdge` after the taker fee — on Kalshi's grid (0.1c steps below 10c, whole cents
-     * above), never below the ask. A longshot's ask often moves in the 0.2s the order takes to arrive;
-     * at exactly the ask seen, those signals got no fill (Oct 31 21:30 would have paid +$66.72).
+     * The IOC limit: the highest price that still keeps `minEdge` after the taker fee, on Kalshi's grid
+     * (0.1c steps below 10c, whole cents above), never below the ask, and no higher than the larger of the
+     * multiplier's price (1/multiplier) and ask + `maxChase`. Signals fire the moment the ask first drops
+     * under 1/multiplier, usually a small last offer that others take within the ~250ms the order needs; 14
+     * of the first 26 signals got no fill, most within a cent of that price. The multiplier only decides
+     * whether to buy; maxChase lets the order pay up to a little more so it still fills.
      */
-    static BigDecimal limitPrice(BigDecimal ask, double fair, double multiplier, double minEdge, double feeRate) {
+    static BigDecimal limitPrice(BigDecimal ask, double fair, double multiplier, double minEdge, double feeRate,
+                                 double maxChase) {
         int askMilli = ask.movePointRight(3).setScale(0, RoundingMode.CEILING).intValueExact();
-        int capMilli = (int) Math.ceil(1000 / multiplier) - 1; // payout must stay strictly above the multiplier
+        int capMilli = Math.max((int) Math.ceil(1000 / multiplier) - 1, askMilli + (int) Math.round(maxChase * 1000));
         for (int milli = capMilli; milli > askMilli; milli--) {
             if (milli >= 100 && milli % 10 != 0) {
                 continue; // whole cents only from 10c up
@@ -383,6 +398,7 @@ public class ApplyStrat {
      */
     private void buy(Market market, String side, int count, BigDecimal price) {
         bought = true;
+        attempts++;
         if (count < 1) {
             return;
         }
@@ -398,7 +414,15 @@ public class ApplyStrat {
         int filled = response == null || response.getFillCount() == null
                 ? 0 : (int) Math.floor(Double.parseDouble(response.getFillCount()));
         if (filled == 0) {
-            log.info("Strat1 — BUY {} x{} @ {} got no fill", side, count, price);
+            if (attempts < maxAttemptsPerMarket) {
+                // A missed longshot offer often comes back within seconds: try again while the signal still passes
+                bought = false;
+                nextAttemptMillis = System.currentTimeMillis() + retryDelayMs;
+                log.info("Strat1 — BUY {} x{} @ {} got no fill (attempt {}/{}), retrying in {}ms", side, count, price,
+                        attempts, maxAttemptsPerMarket, retryDelayMs);
+                return;
+            }
+            log.info("Strat1 — BUY {} x{} @ {} got no fill (attempt {}/{})", side, count, price, attempts, maxAttemptsPerMarket);
             ledger.missed("Strat1", market.getTicker(), side, count, price); // books what it would have made
             return;
         }
