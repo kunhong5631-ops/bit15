@@ -146,6 +146,28 @@ class TradeLedgerTest {
     }
 
     @Test
+    void netSinceAndTradeResultsReadTheRowsAfterACutoff() {
+        TradeLedger ledger = new TradeLedger(mock(KalshiService.class), dir.toString(), "bot");
+        OffsetDateTime cutoff = OffsetDateTime.now().minusSeconds(1);
+        ledger.buy("Strat6", TICKER, "no", 3, d("0.80"), BigDecimal.ZERO, "maker buy");
+        ledger.sell("Strat6", TICKER, "no", 3, d("0.95"), d("0.80"), BigDecimal.ZERO, "take profit");   // +0.45
+        ledger.buy("Strat6", "KXBTC15M-25OCT251445-45", "yes", 3, d("0.85"), BigDecimal.ZERO, "maker buy");
+        ledger.sell("Strat6", "KXBTC15M-25OCT251445-45", "yes", 3, d("0.50"), d("0.85"), d("0.06"), "stop"); // -1.05 - 0.06
+        ledger.buy("Strat6", "KXBTC15M-25OCT251500-00", "no", 3, d("0.80"), BigDecimal.ZERO, "maker buy"); // still open
+        ledger.buy("Strat1", TICKER, "yes", 10, d("0.02"), d("0.01"), "yolo");                          // other strategy
+
+        assertEquals(0, d("-0.66").compareTo(ledger.netSince("Strat6", cutoff)));
+        List<Double> r = ledger.tradeResults("Strat6", cutoff, 100);
+        assertEquals(2, r.size(), "the open trade is left out");
+        assertEquals(0.15, r.get(0), 1e-9);  // +0.45 over 3 contracts
+        assertEquals(-0.37, r.get(1), 1e-9); // -1.11 over 3
+        List<Double> last = ledger.tradeResults("Strat6", cutoff, 1);
+        assertEquals(1, last.size(), "last N only");
+        assertEquals(-0.37, last.get(0), 1e-9);
+        assertEquals(0, BigDecimal.ZERO.compareTo(ledger.netSince("Strat6", OffsetDateTime.now().plusMinutes(1))));
+    }
+
+    @Test
     void settledPositionIsNoLongerCountedAsWaiting() throws Exception {
         KalshiService kalshi = mock(KalshiService.class);
         when(kalshi.getEventMarkets("KXBTC15M-25OCT251430")).thenReturn(List.of(market("no")));

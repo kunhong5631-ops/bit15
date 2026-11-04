@@ -334,6 +334,51 @@ class ApplyStrat6Test {
         verify(orderExecutor).submitMaker(eq("KXBTC15M-NEXT2"), eq("no"), eq("buy"), anyInt(), any());
     }
 
+    private void kelly(double wallet, List<Double> results) {
+        TradeLedger ledger = (TradeLedger) ReflectionTestUtils.getField(strat, "ledger");
+        ReflectionTestUtils.setField(strat, "sizing", "kelly");
+        ReflectionTestUtils.setField(strat, "walletStart", wallet);
+        ReflectionTestUtils.setField(strat, "walletSince", "2026-11-03T22:45:00-05:00");
+        ReflectionTestUtils.setField(strat, "kellyFraction", 0.25);
+        ReflectionTestUtils.setField(strat, "kellyMinTrades", 30);
+        ReflectionTestUtils.setField(strat, "kellyLookbackTrades", 100);
+        ReflectionTestUtils.setField(strat, "maxWalletFractionPerTrade", 0.5);
+        ReflectionTestUtils.setField(strat, "dollarsPerTrade", 3.0);
+        when(ledger.netSince(any(), any())).thenReturn(BigDecimal.ZERO);
+        when(ledger.tradeResults(any(), any(), anyInt())).thenReturn(results);
+    }
+
+    private static List<Double> trades(int wins, double win, int losses, double loss) {
+        List<Double> r = new java.util.ArrayList<>();
+        for (int i = 0; i < wins; i++) r.add(win);
+        for (int i = 0; i < losses; i++) r.add(-loss);
+        return r;
+    }
+
+    @Test
+    void kellySizesFromTheMeasuredEdge() {
+        // p 0.8, W 0.11, L 0.32 -> f = 0.8 - 0.2 x 0.32/0.11 = 0.218; x0.25 x $25 / 0.32 = 4.26 -> 4 contracts
+        kelly(25, trades(80, 0.11, 20, 0.32));
+        assertEquals(4, strat.contractsFor(d("0.81")));
+    }
+
+    @Test
+    void kellyStopsTradingWhenTheEdgeIsGone() {
+        kelly(25, trades(70, 0.11, 30, 0.32)); // f = 0.7 - 0.3 x 2.9 < 0
+        assertEquals(0, strat.contractsFor(d("0.81")));
+    }
+
+    @Test
+    void kellyUsesTheFixedSizeUntilEnoughTradesAndCapsByTheWallet() {
+        kelly(25, trades(10, 0.11, 2, 0.32)); // 12 trades < 30
+        assertEquals(3, strat.contractsFor(d("0.81"))); // floor($3 / 0.81)
+        kelly(4, trades(10, 0.11, 2, 0.32));  // wallet $4: at most $2 in one trade
+        assertEquals(2, strat.contractsFor(d("0.81")));
+        kelly(25, trades(95, 0.11, 5, 0.32)); // big edge: f = 0.805 -> Kelly wants 15 contracts
+        ReflectionTestUtils.setField(strat, "maxWalletFractionPerTrade", 0.3); // cap: $7.50 / 0.81 = 9
+        assertEquals(9, strat.contractsFor(d("0.81")));
+    }
+
     @Test
     void stopsOutWhenFairValueFalls() {
         enterNoAt81();

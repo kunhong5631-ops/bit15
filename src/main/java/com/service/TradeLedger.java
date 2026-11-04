@@ -62,6 +62,8 @@ public class TradeLedger {
     private final Map<String, Stats> today = new TreeMap<>();
     private LocalDate todayDate = LocalDate.now(ET);
     private final List<Pending> pending = new ArrayList<>();
+    /** Every CSV row (split, 11 columns), loaded at startup and appended as written; read by netSince / tradeResults. */
+    private final List<String[]> rows = new ArrayList<>();
     /** Early exits and missed orders waiting for their market's result, keyed by strategy|ticker|side|action. */
     private final Map<String, WhatIf> whatIfs = new TreeMap<>();
 
@@ -323,6 +325,56 @@ public class TradeLedger {
         }
     }
 
+    // ─── Reading ──────────────────────────────────────────────────────────────
+
+    private static boolean realAction(String action) {
+        return action.equals("buy") || action.equals("sell") || action.equals("settle");
+    }
+
+    /** Realized P&L net of all fees for `strategy` from rows at or after `since` (what-if rows excluded). */
+    public synchronized BigDecimal netSince(String strategy, OffsetDateTime since) {
+        BigDecimal net = BigDecimal.ZERO;
+        for (String[] c : rows) {
+            if (!c[1].equals(strategy) || !realAction(c[4]) || OffsetDateTime.parse(c[0]).isBefore(since)) {
+                continue;
+            }
+            net = net.add(c[9].isEmpty() ? BigDecimal.ZERO : new BigDecimal(c[9])).subtract(new BigDecimal(c[8]));
+        }
+        return net;
+    }
+
+    /**
+     * Net result per contract of each closed trade (one per market: its sells and settlement less all its fees,
+     * over the contracts bought) at or after `since`, oldest first, at most the last `limit`. A market still
+     * open (fewer contracts out than in) is left out.
+     */
+    public synchronized List<Double> tradeResults(String strategy, OffsetDateTime since, int limit) {
+        Map<String, double[]> byTicker = new java.util.LinkedHashMap<>(); // bought, closed, pnl - fees
+        for (String[] c : rows) {
+            if (!c[1].equals(strategy) || !realAction(c[4]) || OffsetDateTime.parse(c[0]).isBefore(since)) {
+                continue;
+            }
+            double[] t = byTicker.computeIfAbsent(c[2], k -> new double[3]);
+            int n = Integer.parseInt(c[5]);
+            if (c[4].equals("buy")) {
+                t[0] += n;
+            } else {
+                t[1] += n;
+                // move to the end so the order is by last exit
+                byTicker.remove(c[2]);
+                byTicker.put(c[2], t);
+            }
+            t[2] += (c[9].isEmpty() ? 0 : Double.parseDouble(c[9])) - Double.parseDouble(c[8]);
+        }
+        List<Double> results = new ArrayList<>();
+        for (double[] t : byTicker.values()) {
+            if (t[0] > 0 && t[1] >= t[0]) {
+                results.add(t[2] / t[0]);
+            }
+        }
+        return results.size() <= limit ? results : new ArrayList<>(results.subList(results.size() - limit, results.size()));
+    }
+
     // ─── Files ────────────────────────────────────────────────────────────────
 
     private void write(String strategy, String ticker, String side, String action, int contracts, BigDecimal price,
@@ -341,6 +393,7 @@ public class TradeLedger {
         } catch (IOException e) {
             log.error("Ledger — could not append to {}: {}", tradesFile, e.toString());
         }
+        rows.add(row.split(",", 11));
         apply(strategy, action, contracts, cash, fee, pnl, note, LocalDate.now(ET));
         Stats s = allTime.get(strategy);
         log.info("Ledger — {} {} {} x{} @ {}{} | {} all-time P&L ${} net of fees", strategy, action.toUpperCase(),
@@ -402,6 +455,7 @@ public class TradeLedger {
                     continue;
                 }
                 String[] c = line.split(",", 11);
+                rows.add(c);
                 OffsetDateTime time = OffsetDateTime.parse(c[0]);
                 String action = c[4];
                 String note = c.length > 10 ? c[10].replaceAll("^\"|\"$", "") : "";

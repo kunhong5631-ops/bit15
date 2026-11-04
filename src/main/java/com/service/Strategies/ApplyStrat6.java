@@ -133,6 +133,21 @@ public class ApplyStrat6 {
     private double maxVolRatio;
     @Value("${strat6.dollarsPerTrade}")
     private double dollarsPerTrade;
+    /** "fixed" = dollarsPerTrade per trade; "kelly" = fractional Kelly on walletMoney (see contractsFor). */
+    @Value("${strat6.sizing}")
+    private String sizing;
+    @Value("${strat6.walletStart}")
+    private double walletStart;
+    @Value("${strat6.walletSince}")
+    private String walletSince;
+    @Value("${strat6.kellyFraction}")
+    private double kellyFraction;
+    @Value("${strat6.kellyMinTrades}")
+    private int kellyMinTrades;
+    @Value("${strat6.kellyLookbackTrades}")
+    private int kellyLookbackTrades;
+    @Value("${strat6.maxWalletFractionPerTrade}")
+    private double maxWalletFractionPerTrade;
     // ─── State (guarded by "this") ────────────────────────────────────────────
     private Market market;
     private String ticker;
@@ -211,12 +226,16 @@ public class ApplyStrat6 {
     @PostConstruct
     public void start() {
         log.info("ApplyStrat6 (favorite maker) {} | favorite ask {}-{} | edge >= {} (+{} for YES) after {} maker fee | "
-                        + "entries {}s -> {}s before close | exit +{} as maker, stop {} | {} | ${}/trade",
+                        + "entries {}s -> {}s before close | exit +{} as maker, stop {} | {} | {} | wallet ${} since {}",
                 dryRun ? "DRY RUN — no orders" : "LIVE", minPrice, maxPrice, minEdge, yesExtraEdge, makerFeeRate,
                 entryStartSecondsLeft, entryStopSecondsLeft, takeProfit,
                 stopPrice > 0 ? "when the bid falls to " + stopPrice : "at fair <= entry - " + stopLoss,
                 holdToSettlement ? "else hold to settlement" : "else sell " + exitBySecondsLeft + "s before close",
-                dollarsPerTrade);
+                "kelly".equalsIgnoreCase(sizing)
+                        ? String.format("sizing %.2f Kelly after %d trades (else $%s/trade), max %.0f%% of wallet per trade",
+                        kellyFraction, kellyMinTrades, dollarsPerTrade, 100 * maxWalletFractionPerTrade)
+                        : "$" + dollarsPerTrade + "/trade",
+                String.format("%.2f", walletMoney()), walletSince);
         strategyThread = Schedulers.newBoundedElastic(1, Integer.MAX_VALUE, "strat6");
         subscription = Flux.merge(
                         bookStream.updates(),
@@ -360,7 +379,7 @@ public class ApplyStrat6 {
             return false;
         }
         lastBlockReason = null;
-        int count = (int) Math.floor(dollarsPerTrade / price.doubleValue());
+        int count = contractsFor(price);
         if (count < 1) {
             return false;
         }
@@ -701,8 +720,8 @@ public class ApplyStrat6 {
                 position.side.toUpperCase(), position.ticker, contracts, price, why, position.entryPrice,
                 String.format("%+.2f", pnl), position.remaining > 0 ? " | " + position.remaining + " left" : "");
         if (position.remaining <= 0) {
-            log.info("Strat6 — TRADE DONE {} | total P&L ${} before fees", position.ticker,
-                    String.format("%+.2f", position.realizedPnl));
+            log.info("Strat6 — TRADE DONE {} | total P&L ${} before fees | wallet ${}", position.ticker,
+                    String.format("%+.2f", position.realizedPnl), String.format("%.2f", walletMoney()));
             if (position.realizedPnl < 0 && skipMarketsAfterStop > 0) {
                 // The market after a stop stopped out 31% of the time vs 23-24% overall (Oct 27 - Nov 2)
                 marketsToSkip = skipMarketsAfterStop;
@@ -731,6 +750,73 @@ public class ApplyStrat6 {
 
     private String strategyName() {
         return dryRun ? "Strat6 (dry run)" : "Strat6";
+    }
+
+    // ─── Sizing ───────────────────────────────────────────────────────────────
+
+    /** walletStart plus this strategy's realized P&L net of fees since walletSince (rebuilt from the trades CSV). */
+    double walletMoney() {
+        BigDecimal net = walletSince == null ? null : ledger.netSince(strategyName(), OffsetDateTime.parse(walletSince));
+        return walletStart + (net == null ? 0 : net.doubleValue());
+    }
+
+    /** Kelly inputs from closed trades since walletSince: win rate, average win and loss per contract (net of fees). */
+    record KellyInputs(int trades, double winRate, double avgWin, double avgLoss) {
+        /** Fraction of the wallet to risk per trade: p - (1 - p) * L / W; negative = no edge. */
+        double fraction() {
+            return avgWin <= 0 || avgLoss <= 0 ? 0 : winRate - (1 - winRate) * avgLoss / avgWin;
+        }
+    }
+
+    KellyInputs kellyInputs() {
+        List<Double> results = ledger.tradeResults(strategyName(), OffsetDateTime.parse(walletSince), kellyLookbackTrades);
+        if (results == null) {
+            results = List.of();
+        }
+        double wins = 0, sumWin = 0, sumLoss = 0;
+        for (double r : results) {
+            if (r > 0) {
+                wins++;
+                sumWin += r;
+            } else {
+                sumLoss -= r;
+            }
+        }
+        int n = results.size();
+        double losses = n - wins;
+        return new KellyInputs(n, n == 0 ? 0 : wins / n, wins == 0 ? 0 : sumWin / wins, losses == 0 ? 0 : sumLoss / losses);
+    }
+
+    /**
+     * Contracts to quote at `price`. Fixed: dollarsPerTrade worth. Kelly: risk kellyFraction x Kelly of
+     * walletMoney, where one contract risks its average loss; at most maxWalletFractionPerTrade of the wallet in
+     * one trade; 0 (no trade) when the measured edge is gone. Until kellyMinTrades trades have closed since
+     * walletSince (under the current settings), falls back to the fixed size, capped by the wallet.
+     */
+    int contractsFor(BigDecimal price) {
+        int fixed = (int) Math.floor(dollarsPerTrade / price.doubleValue());
+        if (!"kelly".equalsIgnoreCase(sizing)) {
+            return fixed;
+        }
+        double wallet = walletMoney();
+        if (wallet <= 0) {
+            log.warn("Strat6 — wallet ${} is empty, not trading", String.format("%.2f", wallet));
+            return 0;
+        }
+        int maxByWallet = (int) Math.floor(wallet * maxWalletFractionPerTrade / price.doubleValue());
+        KellyInputs k = kellyInputs();
+        if (k.trades() < kellyMinTrades || k.avgLoss() <= 0) {
+            log.info("Strat6 — sizing: fixed ${} until {} trades since {} ({} so far) | wallet ${}", dollarsPerTrade,
+                    kellyMinTrades, walletSince, k.trades(), String.format("%.2f", wallet));
+            return Math.min(fixed, maxByWallet);
+        }
+        double f = k.fraction();
+        int contracts = f <= 0 ? 0 : (int) Math.floor(kellyFraction * f * wallet / k.avgLoss());
+        log.info("Strat6 — sizing: Kelly {} | p {} W {} L {} over {} trades | x{} of wallet ${} -> x{} (cap x{})",
+                String.format("%.3f", f), String.format("%.3f", k.winRate()), String.format("%.3f", k.avgWin()),
+                String.format("%.3f", k.avgLoss()), k.trades(), kellyFraction, String.format("%.2f", wallet),
+                contracts, maxByWallet);
+        return Math.min(contracts, maxByWallet);
     }
 
     private void onNewMarket(Market next) {
