@@ -363,9 +363,25 @@ class ApplyStrat6Test {
     }
 
     @Test
-    void kellyStopsTradingWhenTheEdgeIsGone() {
+    void kellyStopsTradingWhenTheEdgeIsGoneAndNoProbeIsSet() {
         kelly(25, trades(70, 0.11, 30, 0.32)); // f = 0.7 - 0.3 x 2.9 < 0
         assertEquals(0, strat.contractsFor(d("0.81")));
+    }
+
+    @Test
+    void kellyKeepsProbingWithMinimumSizeWhenTheEdgeIsGone() {
+        kelly(25, trades(70, 0.11, 30, 0.32));
+        ReflectionTestUtils.setField(strat, "kellyProbeContracts", 1);
+        assertEquals(1, strat.contractsFor(d("0.81")), "a frozen estimate could never recover");
+    }
+
+    @Test
+    void sizingIsLoggedOnlyWhenItChanges() {
+        kelly(25, trades(80, 0.11, 20, 0.32));
+        strat.contractsFor(d("0.81"));
+        Object first = field("lastSizingLog");
+        strat.contractsFor(d("0.81"));
+        assertSame(first, field("lastSizingLog"), "same decision: not logged again");
     }
 
     @Test

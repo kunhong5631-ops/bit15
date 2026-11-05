@@ -148,6 +148,9 @@ public class ApplyStrat6 {
     private int kellyLookbackTrades;
     @Value("${strat6.maxWalletFractionPerTrade}")
     private double maxWalletFractionPerTrade;
+    @Value("${strat6.kellyProbeContracts}")
+    private int kellyProbeContracts;
+    private String lastSizingLog;
     // ─── State (guarded by "this") ────────────────────────────────────────────
     private Market market;
     private String ticker;
@@ -800,23 +803,37 @@ public class ApplyStrat6 {
         }
         double wallet = walletMoney();
         if (wallet <= 0) {
-            log.warn("Strat6 — wallet ${} is empty, not trading", String.format("%.2f", wallet));
+            logSizing(String.format("Strat6 — wallet $%.2f is empty, not trading", wallet));
             return 0;
         }
         int maxByWallet = (int) Math.floor(wallet * maxWalletFractionPerTrade / price.doubleValue());
         KellyInputs k = kellyInputs();
         if (k.trades() < kellyMinTrades || k.avgLoss() <= 0) {
-            log.info("Strat6 — sizing: fixed ${} until {} trades since {} ({} so far) | wallet ${}", dollarsPerTrade,
-                    kellyMinTrades, walletSince, k.trades(), String.format("%.2f", wallet));
+            logSizing(String.format("Strat6 — sizing: fixed $%s until %d trades since %s (%d so far) | wallet $%.2f",
+                    dollarsPerTrade, kellyMinTrades, walletSince, k.trades(), wallet));
             return Math.min(fixed, maxByWallet);
         }
         double f = k.fraction();
-        int contracts = f <= 0 ? 0 : (int) Math.floor(kellyFraction * f * wallet / k.avgLoss());
-        log.info("Strat6 — sizing: Kelly {} | p {} W {} L {} over {} trades | x{} of wallet ${} -> x{} (cap x{})",
-                String.format("%.3f", f), String.format("%.3f", k.winRate()), String.format("%.3f", k.avgWin()),
-                String.format("%.3f", k.avgLoss()), k.trades(), kellyFraction, String.format("%.2f", wallet),
-                contracts, maxByWallet);
+        int contracts;
+        if (f <= 0) {
+            // No measured edge. Stopping outright would freeze the estimate (no new trades, same lookback forever),
+            // so keep probing with a minimum size until the recent trades show an edge again
+            contracts = kellyProbeContracts;
+        } else {
+            contracts = (int) Math.floor(kellyFraction * f * wallet / k.avgLoss());
+        }
+        logSizing(String.format("Strat6 — sizing: Kelly %.3f | p %.3f W %.3f L %.3f over %d trades | x%s of wallet $%.2f -> x%d%s (cap x%d)",
+                f, k.winRate(), k.avgWin(), k.avgLoss(), k.trades(), kellyFraction, wallet, contracts,
+                f <= 0 ? " probe" : "", maxByWallet));
         return Math.min(contracts, maxByWallet);
+    }
+
+    /** The sizing decision is made on every quote attempt (many times a second); log it only when it changes. */
+    private void logSizing(String message) {
+        if (!message.equals(lastSizingLog)) {
+            lastSizingLog = message;
+            log.info(message);
+        }
     }
 
     private void onNewMarket(Market next) {
