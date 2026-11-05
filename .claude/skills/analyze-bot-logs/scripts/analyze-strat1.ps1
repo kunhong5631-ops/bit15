@@ -34,18 +34,20 @@ $log = @(Read-BotLog $bot $LogRoot | Where-Object { $t = Get-LogTime $_; $t -and
 $filled = @{}; foreach ($l in $log) { if ($l -match 'BOUGHT (?:YES|NO) (\S+) x\d+ @ (\S+)') { $filled[$Matches[1]] = $Matches[2] } }
 $seen = @{}
 $sig = foreach ($l in $log) {
-    if ($l -notmatch 'Yolo .{1,4} BUY (yes|no) \| delta: (\S+) \| trend (\S+) over \d+s .*\| ask: (\S+) \((\S+)x\) \| fair (\S+) \(edge (\S+)\)(.*)\| (KXBTC15M-\S+)') { continue }
+    # Named groups; the ask size ("x616"), limit ("-> limit 0.10") and attempt parts were added later and are optional
+    if ($l -notmatch 'Yolo .{1,4} BUY (?<side>yes|no) \| delta: (?<dist>\S+) \| trend (?<trend>\S+) over \d+s .*?\| ask: (?<ask>[\d.]+)(?: x(?<size>[\d.]+))? \((?<mult>\S+)x\)(?: -> limit (?<limit>[\d.]+))? \| fair (?<fair>\S+) \(edge (?<edge>\S+)\)(?<rest>.*)\| (?<ticker>KXBTC15M-\S+)') { continue }
     $m = $Matches.Clone() # later -match calls overwrite $Matches
-    if ($seen.ContainsKey($m[9])) { continue }; $seen[$m[9]] = 1
-    $sigma = $null; if ($m[8] -match 'sigma \$([\d.]+)/s') { $sigma = [double]$Matches[1] }
+    $t = $m['ticker']
+    if ($seen.ContainsKey($t)) { continue }; $seen[$t] = 1
+    $sigma = $null; if ($m['rest'] -match 'sigma \$([\d.]+)/s') { $sigma = [double]$Matches[1] }
     [pscustomobject]@{
-        when = (Get-LogTime $l).ToString('MM-dd HH:mm'); market = $m[9].Substring(9); side = $m[1]; dist = [double]$m[2]; trend = [double]$m[3]
-        ask = [double]$m[4]; fair = [double]$m[6]; sigma = $sigma
-        fill = $(if ($filled.ContainsKey($m[9])) { "@ $($filled[$m[9]])" } else { 'no fill' })
-        result = $(if ($result.ContainsKey($m[9])) { if ($result[$m[9]] -eq $m[1].ToUpper()) { 'WON' } else { 'lost' } } else { '?' })
+        when = (Get-LogTime $l).ToString('MM-dd HH:mm'); market = $t.Substring(9); side = $m['side']; dist = [double]$m['dist']; trend = [double]$m['trend']
+        ask = [double]$m['ask']; size = $m['size']; limit = $m['limit']; fair = [double]$m['fair']; sigma = $sigma
+        fill = $(if ($filled.ContainsKey($t)) { "@ $($filled[$t])" } else { 'no fill' })
+        result = $(if ($result.ContainsKey($t)) { if ($result[$t] -eq $m['side'].ToUpper()) { 'WON' } else { 'lost' } } else { '?' })
     }
 }
-if ($sig) { $sig | Format-Table when, market, side, ask, fair, dist, trend, sigma, fill, result -AutoSize | Out-String -Width 200 } else { "  none" }
+if ($sig) { $sig | Format-Table when, market, side, ask, size, limit, fair, dist, trend, sigma, fill, result -AutoSize | Out-String -Width 200 } else { "  none" }
 
 $warn = $log | Where-Object { $_ -match ' (WARN|ERROR) ' -and $_ -notmatch 'not listed on Kalshi|failed to load KXBTC15M|reconnecting' } |
     ForEach-Object { ($_ -replace '^.*?(WARN|ERROR) 1 --- \[[^\]]*\] \S+\s*: ', '$1 ') -replace '\d+', '#' } | Group-Object | Sort-Object Count -Descending | Select-Object -First 8
