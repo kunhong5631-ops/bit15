@@ -13,6 +13,7 @@ Produce a **summary + suggestions** for the strategies the user asks about (both
 |---|---|---|
 | `bit15-favorite` | Strat6, favorite maker (buys 0.80–0.94 favorites as maker, +takeProfit maker exit, fair-value stop) | `bit15-favorite.log`, `-trades.csv`, `-stats.txt`, `archive/*.log.gz` |
 | `bit15-strat1` | Strat1, yolo longshot (IOC buy of the cheap side, held to settlement) | same layout |
+| `bit15-daily` | Strat7, daily tail ticket (1c YES on the daily 5pm event at 4pm ET, maker sell at entry x `strat7.takeProfitMultiplier` (10x), rest settles). No script yet: read the CSV/stats and grep `Strat7 —` lines; settings in `application-daily.properties` | same layout |
 
 - **Always include `archive/*.log.gz`.** The log rolls over at midnight; the current file only holds today. The scripts already do this.
 - **trades.csv** columns: `time,strategy,ticker,side,action,contracts,price,cash,fee,pnl,note`. Actions: `buy`, `sell`, `settle`, plus two what-if rows that never touch real P&L:

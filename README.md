@@ -11,6 +11,8 @@ A Spring Boot bot that trades Kalshi's Bitcoin prediction markets: the **15-minu
 | `ApplyStrat3` (early scalp) | `fifteen-min` | 15-min | In the first minutes of a market, buys whichever side drops to `buyThreshold` or below, then takes profit with a target that shrinks every minute, and force-sells before close. Uses the live WebSocket order book. |
 | `ApplyStrat6` (favorite maker) | `fifteen-min` | 15-min | Between `entryStartSecondsLeft` and `entryStopSecondsLeft` (default 720s → 180s), finds the favorite (ask between `minPrice` and `maxPrice`, 70¢–92¢). If BRTI fair value beats our bid by `minEdge` after the maker fee (YES needs `yesExtraEdge` more), rests a post-only buy 1¢ above the best bid. Then rests a post-only sell at entry + `takeProfit`, stops out if fair value falls `stopLoss` below entry, and otherwise holds to settlement. Makers lose far less than takers on Kalshi, favorites are slightly underpriced, and YES is overbet. Dry run by default. |
 
+| `ApplyStrat7` (daily tail ticket) | `daily` | Daily | Within `entryWindowMinutes` of a new daily event opening (4pm ET, for the next day's 5pm close), buys YES on the lowest strike priced at `targetPrice` (1¢) with up to `maxSpendPerDay`. Then rests a post-only sell at `takeProfitMultiplier` x entry (10x: 1¢ → 10¢); when it fills it's out of the event, and anything unsold by the close settles. Friday's 5pm event is Kalshi's weekly (listed a week ahead), so there's no new daily event on Thursdays. Dry run by default. |
+
 `ApplyStrat`, `ApplyStrat4`, `ApplyStrat5` and `ApplyStrat6` read the official BRTI from Kalshi's WebSocket (`BrtiIndexStream`). `ApplyStrat2` and `ApplyStrat3` only need Kalshi's order book.
 
 ## Setup
@@ -155,6 +157,7 @@ Requires JDK 21.
 | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | `fifteen-min` | Runs `ApplyStrat` + `ApplyStrat3` on the 15-min markets                                                                                   |
 | `one-hour`    | Runs `ApplyStrat2` on the hourly markets                                                                                                  |
+| `daily`       | Runs `ApplyStrat7` on the daily (5pm ET) markets                                                                                          |
 | `demo`        | Combine with the above. Points every Kalshi call at demo, uses the `KAL_DEMO_*` keys, turns `ApplyStrat` off, and logs order-book updates |
 
 ## Configuration
@@ -209,6 +212,19 @@ Example with `takeProfit=0.10`, `takeProfitDecayPerMinute=0.01`, `minTakeProfit=
 | `strat.hourly.maxSpendPerHour`   | Maximum dollars per hour, split evenly between YES and NO (`contracts per side = maxSpendPerHour / 2 / targetPrice`) |
 | `strat.hourly.entryWindowMinutes`| Only buy within this many minutes after the hour opens                                       |
 | `strat.hourly.scanMs`            | How often to check the hourly markets                                                        |
+
+### ApplyStrat7 — `application-daily.properties`
+
+| Property                    | Meaning                                                                                          |
+| --------------------------- | ------------------------------------------------------------------------------------------------ |
+| `strat7.enabled`            | Turn the strategy on/off                                                                         |
+| `strat7.dryRun`             | `true` logs and books what it would buy (at the ask, up to the ask size) without placing orders |
+| `strat7.targetPrice`        | Buy YES on the first (lowest) strike whose YES ask is at or below this                           |
+| `strat7.maxSpendPerDay`     | Maximum dollars per daily event, all on YES (`contracts = maxSpendPerDay / targetPrice`)         |
+| `strat7.entryWindowMinutes` | Only buy within this many minutes after the daily event opens                                   |
+| `strat7.takeProfitMultiplier` | Once buying ends, rest a post-only sell of everything at entry x this (`10`: 1¢ → 10¢, rounded up to a cent, max 99¢); unsold contracts settle. `0` = hold to settlement |
+| `strat7.exitPollMs`         | How often to check the take-profit sell                                                          |
+| `strat7.scanMs`             | How often to check the daily markets                                                             |
 
 ## Project layout
 

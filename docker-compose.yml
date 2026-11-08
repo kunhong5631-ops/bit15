@@ -5,6 +5,7 @@
 #   prod-twap     bit15-twap (Strat4)                                  REAL MONEY
 #   prod-fade     bit15-fade (Strat5)                                  REAL MONEY
 #   prod-favorite bit15-favorite (Strat6)                              dry run until STRAT6_DRYRUN is "false"
+#   prod-daily    bit15-daily (Strat7 daily 1c YES)                    dry run until STRAT7_DRYRUN is "false"
 #   scraper-prod  brti-scraper-prod on its own
 #   demo-15min    bit15-demo, -yolo, -twap, -fade, -favorite            paper money
 #   demo-1hour    bit15-demo-1hour                                     paper money
@@ -162,6 +163,20 @@ services:
       STRAT3_ENABLED: "false"
       STRAT6_ENABLED: "true"
       STRAT6_DRYRUN: "false"
+    restart: unless-stopped
+
+  # Strat7 daily tail ticket (1c YES on the daily 5pm event). DRY RUN: set STRAT7_DRYRUN "false" to trade real money.
+  bit15-daily:
+    <<: *bit15
+    profiles: ["prod-daily"]
+    container_name: bit15-daily
+    ports:
+      - "8093:8080"
+    environment:
+      <<: *prod-env
+      BOT_NAME: bit15-daily
+      SPRING_PROFILES_ACTIVE: daily
+      STRAT7_DRYRUN: "true"
     restart: unless-stopped
 
   # ─── DEMO (Kalshi paper money) ──────────────────────────────────────────────
