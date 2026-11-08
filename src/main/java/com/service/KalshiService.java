@@ -62,25 +62,6 @@ public class KalshiService {
         return "KXBTCD-" + formatTickerTime(close, "yyMMMddHH");
     }
 
-    /**
-     * Event ticker of the newest daily market, e.g. KXBTCD-26NOV0817 ("BTC price on Nov 8 at 5pm ET").
-     * Daily events are the 5pm ET events of the hourly series; each opens at 4pm ET the day before.
-     * This is the first 5pm close more than 65 minutes away, so it switches to tomorrow's event at 3:55pm,
-     * 5 minutes before that event is listed (no point asking Kalshi for it earlier).
-     */
-    public String latestBtcDailyEventTicker() {
-        return btcDailyEventTicker(ZonedDateTime.now(ZoneId.of("America/New_York")));
-    }
-
-    static String btcDailyEventTicker(ZonedDateTime now) {
-        ZonedDateTime nowET = now.withZoneSameInstant(ZoneId.of("America/New_York"));
-        ZonedDateTime close = nowET.toLocalDate().atTime(17, 0).atZone(nowET.getZone());
-        if (!close.isAfter(nowET.plusMinutes(65))) {
-            close = close.plusDays(1);
-        }
-        return "KXBTCD-" + formatTickerTime(close, "yyMMMddHH");
-    }
-
     private static String formatTickerTime(ZonedDateTime time, String pattern) {
         return time.format(DateTimeFormatter.ofPattern(pattern).withLocale(Locale.ENGLISH)).toUpperCase();
     }

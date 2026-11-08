@@ -1,6 +1,9 @@
 package com.service;
 
-import com.model.kalshi.*;
+import com.model.polymarket.PmAmount;
+import com.model.polymarket.PmBook;
+import com.model.polymarket.PmMarket;
+import com.model.polymarket.PmOrder;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -12,35 +15,40 @@ import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.DayOfWeek;
+import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.OffsetDateTime;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
- * Daily tail ticket on the BTC daily market (the 5pm ET event of KXBTCD, e.g. KXBTCD-26NOV0817).
+ * Daily tail ticket on Polymarket US: 1c NO on the daily BTC ladder ("BTC Price Today at 5PM ET",
+ * event btc-above-day-YYYY-MM-DD, one "BTC at or above $X" market per strike, $250 apart, settled on
+ * the BRTI 60-second average like Kalshi's).
  *
- * Entry, like ApplyStrat2 but once a day and YES only: each daily event has one "BTC at or above $X"
- * market per strike, and YES gets cheaper as the strike rises. Within entryWindowMinutes of a new
- * daily event opening (4pm ET, the day before its 5pm close), buy YES on the first (lowest) strike
- * whose YES ask is at most targetPrice (e.g. 1c), spending at most maxSpendPerDay.
+ * Entry: each daily ladder is listed at 4pm ET the day before its 5pm close. Within entryWindowMinutes
+ * of it opening, buy NO on the first strike below the price whose NO costs at most targetPrice (the
+ * highest strike with NO ask <= 1c), spending at most maxSpendPerDay. This pays if BTC falls below that
+ * strike by tomorrow 5pm.
  *
- * Exit: once buying ends, rest a post-only sell of everything at entry x takeProfitMultiplier (10 = 1c -> 10c)
- * and check it every
- * exitPollMs. When it fills, the trade is done and we're out of the event. If the bid is already at the
- * target (post-only rejected), sell immediate-or-cancel at the target instead. Whatever hasn't sold by
- * the close is held to settlement. takeProfitMultiplier=0 holds everything to settlement.
+ * Exit: once buying ends, rest a post-only sell of everything at entry x takeProfitMultiplier and check it
+ * every exitPollMs. When it fills, the trade is done and we're out of the event. If the NO bid is already at
+ * the target, sell immediate-or-cancel at the target instead. Whatever hasn't sold by the close is held to
+ * settlement. takeProfitMultiplier=0 holds everything to settlement.
  *
- * Friday's 5pm event is Kalshi's weekly, listed a week ahead, so no new daily event opens on
- * Thursday and this sits that day out.
+ * Polymarket US trades one instrument per market (YES): buying NO at p is ORDER_INTENT_BUY_SHORT at YES
+ * price 1 - p, and the NO ask is 1 - the YES bid. There is no daily ladder closing on a Friday (the weekly
+ * owns that expiry), so this sits Thursdays out.
  *
- * dryRun=true places no orders: buys fill at the ask up to the ask size, and the exit fills once the
- * YES bid reaches the target.
- *
- * Positions live in memory: a restart while holding leaves the resting sell on Kalshi but drops the
- * position from this bot's ledger.
+ * dryRun=true places no orders: buys fill at the NO ask up to its size, and the exit fills once the NO bid
+ * reaches the target. Positions live in memory: a restart while holding leaves the resting sell on
+ * Polymarket but drops the position from this bot's ledger.
  */
 @Slf4j
 @Service
@@ -49,10 +57,14 @@ import java.util.Optional;
 @RequiredArgsConstructor
 public class ApplyStrat7 {
     private static final String NAME = "Strat7";
+    private static final String SIDE = "no";
     private static final BigDecimal MAX_PRICE = new BigDecimal("0.99");
+    /** The daily ladder is listed this long before its 5pm close (4pm ET the day before). */
+    private static final Duration LISTED_BEFORE_CLOSE = Duration.ofHours(25);
+    /** Stop looking for a ladder that still isn't listed this long after its entry window would have ended. */
+    private static final Duration LISTING_GRACE = Duration.ofMinutes(30);
 
-    private final KalshiService kalshiService;
-    private final OrderExecutor orderExecutor;
+    private final PolymarketUsService polymarket;
     private final TradeLedger ledger;
     // ─── Config ───────────────────────────────────────────────────────────────
     @Value("${strat7.dryRun}")
@@ -69,35 +81,37 @@ public class ApplyStrat7 {
     private long exitPollMs;
     // ─── State (guarded by "this") ────────────────────────────────────────────
     /** Today's buying. */
-    private String eventTicker;
+    private String eventSlug;
+    private LocalDate closeDate;
     private OffsetDateTime eventOpenTime;
     private boolean buyingDone;
     private int remainingToBuy;
-    private Market boughtMarket;
+    private PmMarket boughtMarket;
     private int boughtContracts;
     private BigDecimal boughtCost = BigDecimal.ZERO;
     /** Held positions. Yesterday's can still be open (until 5pm) when today's buying starts at 4pm. */
     private final List<Position> positions = new ArrayList<>();
 
     private static final class Position {
-        final String ticker;
-        final String eventTicker;
+        final String slug;
+        final String eventSlug;
         final OffsetDateTime closeTime;
         final BigDecimal entryPrice;
         final BigDecimal target;
         final int contracts;
         int remaining;
         String exitOrderId;
-        /** Fills of the current exit order already booked (its fill_count is a running total). */
+        /** Fills of the current exit order already booked (its cumQuantity is a running total). */
         int exitSold;
         BigDecimal exitFeesBooked = BigDecimal.ZERO;
         long nextPollMillis;
         BigDecimal realizedPnl = BigDecimal.ZERO;
 
-        Position(Market market, BigDecimal entryPrice, BigDecimal target, int contracts) {
-            this.ticker = market.getTicker();
-            this.eventTicker = market.getEvent_ticker();
-            this.closeTime = market.getClose_time();
+        Position(PmMarket market, String eventSlug, OffsetDateTime closeTime, BigDecimal entryPrice, BigDecimal target,
+                 int contracts) {
+            this.slug = market.getSlug();
+            this.eventSlug = eventSlug;
+            this.closeTime = closeTime;
             this.entryPrice = entryPrice;
             this.target = target;
             this.contracts = contracts;
@@ -107,7 +121,10 @@ public class ApplyStrat7 {
 
     @PostConstruct
     public void logStartupConfig() {
-        log.info("ApplyStrat7 (daily) {} | buy first YES at <= ${} | max ${} per day = {} contracts | first {} min after the daily event opens | {}",
+        if (!dryRun && !polymarket.canTrade()) {
+            throw new IllegalStateException("strat7.dryRun=false needs a Polymarket US API key: set POLYMARKET_KEY_ID and POLYMARKET_SECRET_KEY");
+        }
+        log.info("ApplyStrat7 (daily, Polymarket US) {} | buy first NO at <= ${} | max ${} per day = {} contracts | first {} min after the daily ladder opens | {}",
                 dryRun ? "DRY RUN" : "LIVE", targetPrice, maxSpendPerDay, contractsPerDay(), entryWindowMinutes,
                 takeProfitMultiplier.signum() > 0
                         ? "exit: maker sell at " + takeProfitMultiplier + "x entry, checked every " + exitPollMs + "ms, else hold to settlement"
@@ -119,9 +136,10 @@ public class ApplyStrat7 {
     @Scheduled(fixedDelayString = "${strat7.scanMs}")
     public synchronized void scan() {
         manageExits();
-        String latest = kalshiService.latestBtcDailyEventTicker();
-        if (!latest.equals(eventTicker)) {
-            startDay(latest);
+        LocalDate close = PolymarketUsService.dailyCloseDate(ZonedDateTime.now(PolymarketUsService.ET));
+        String slug = PolymarketUsService.dailyEventSlug(close);
+        if (!slug.equals(eventSlug)) {
+            startDay(slug, close);
         }
         if (buyingDone) {
             return;
@@ -131,71 +149,88 @@ public class ApplyStrat7 {
             finishBuying();
             return;
         }
-        List<Market> markets;
+        List<PmMarket> ladder;
         try {
-            markets = kalshiService.getEventMarkets(eventTicker);
-        } catch (Exception e) {
-            // Tomorrow's event is looked up from 3:55pm but only listed at 4pm
-            if (String.valueOf(e.getMessage()).contains("not_found")) {
-                log.debug("Strat7 — {} not listed yet", eventTicker);
+            ladder = polymarket.getEventMarkets(eventSlug).stream()
+                    .filter(m -> m.isAboveBelow() && m.strike() != null)
+                    .toList();
+        } catch (PolymarketUsService.NotListedException e) {
+            // Tomorrow's ladder is looked up from 3:55pm but only listed at ~4pm
+            if (Instant.now().isAfter(listingDeadline())) {
+                log.info("Strat7 — {} still not listed {} min after its entry window; nothing to buy today",
+                        eventSlug, LISTING_GRACE.toMinutes());
+                buyingDone = true;
             } else {
-                log.warn("Strat7 — failed to load {}: {}", eventTicker, e.getMessage());
+                log.debug("Strat7 — {} not listed yet", eventSlug);
             }
             return;
+        } catch (Exception e) {
+            log.warn("Strat7 — failed to load {}: {}", eventSlug, e.getMessage());
+            return;
         }
-        if (markets.isEmpty()) {
-            return; // not listed yet, retry next scan
+        if (ladder.isEmpty()) {
+            return; // listed without strikes yet, retry next scan
         }
         if (eventOpenTime == null) {
-            eventOpenTime = markets.getFirst().getOpen_time();
+            // The event is created at 4:00pm but its strikes open for trading a few minutes later
+            eventOpenTime = ladder.stream().map(PmMarket::getStartDate).filter(Objects::nonNull)
+                    .min(Comparator.naturalOrder()).orElse(OffsetDateTime.now());
             if (Instant.now().isAfter(windowEnd())) {
-                // e.g. app started after the window, or Friday's weekly event that opened a week ago
-                log.info("Strat7 — {} opened at {}, more than {} min ago; nothing to buy until the next daily event",
-                        eventTicker, eventOpenTime, entryWindowMinutes);
+                // e.g. app started after the window
+                log.info("Strat7 — {} opened at {}, more than {} min ago; nothing to buy until the next daily ladder",
+                        eventSlug, eventOpenTime, entryWindowMinutes);
                 buyingDone = true;
                 return;
             }
         }
-        firstYesAtTarget(markets).ifPresent(this::buy);
+        firstNoAtTarget(ladder).ifPresent(this::buy);
     }
 
-    private void startDay(String ticker) {
-        if (eventTicker != null && !buyingDone) {
+    private void startDay(String slug, LocalDate close) {
+        if (eventSlug != null && !buyingDone) {
             finishBuying();
         }
-        eventTicker = ticker;
+        eventSlug = slug;
+        closeDate = close;
         eventOpenTime = null;
         remainingToBuy = contractsPerDay();
         buyingDone = remainingToBuy <= 0;
         boughtMarket = null;
         boughtContracts = 0;
         boughtCost = BigDecimal.ZERO;
-        log.info("Strat7 — watching {} | buying up to {} YES at <= ${} within {} min of it opening",
-                ticker, remainingToBuy, targetPrice, entryWindowMinutes);
+        if (close.getDayOfWeek() == DayOfWeek.FRIDAY) {
+            log.info("Strat7 — {} would close on a Friday: Polymarket US lists no daily ladder then (the weekly owns that expiry); nothing to buy today",
+                    slug);
+            buyingDone = true;
+            return;
+        }
+        log.info("Strat7 — watching {} | buying up to {} NO at <= ${} within {} min of it opening",
+                slug, remainingToBuy, targetPrice, entryWindowMinutes);
     }
 
     /** Entry window over (or budget spent): report what's left unbought and start the exit. */
     private void finishBuying() {
         buyingDone = true;
         if (remainingToBuy > 0) {
-            log.info("Strat7 — entry window over for {}, {} YES contracts left unbought", eventTicker, remainingToBuy);
+            log.info("Strat7 — entry window over for {}, {} NO contracts left unbought", eventSlug, remainingToBuy);
         }
         if (boughtContracts <= 0) {
-            log.info("Strat7 — no position in {} today", eventTicker);
+            log.info("Strat7 — no position in {} today", eventSlug);
             return;
         }
         BigDecimal entry = boughtCost.divide(BigDecimal.valueOf(boughtContracts), 4, RoundingMode.HALF_UP);
+        OffsetDateTime closeTime = PolymarketUsService.dailyClose(closeDate).toOffsetDateTime();
         if (takeProfitMultiplier.signum() <= 0) {
-            log.info("Strat7 — holding YES {} x{} @ {} to settlement (no take profit)",
-                    boughtMarket.getTicker(), boughtContracts, entry);
-            ledger.holdToSettlement(NAME, boughtMarket.getTicker(), "yes", boughtContracts, entry,
-                    boughtMarket.getClose_time());
+            log.info("Strat7 — holding NO {} x{} @ {} to settlement (no take profit)",
+                    boughtMarket.getSlug(), boughtContracts, entry);
+            ledger.holdToSettlement(NAME, boughtMarket.getSlug(), SIDE, boughtContracts, entry, closeTime);
             return;
         }
-        Position p = new Position(boughtMarket, entry, exitTarget(entry, takeProfitMultiplier), boughtContracts);
+        Position p = new Position(boughtMarket, eventSlug, closeTime, entry, exitTarget(entry, takeProfitMultiplier),
+                boughtContracts);
         positions.add(p);
-        log.info("Strat7 — holding YES {} (strike ${}) x{} @ {} | take profit at {} | closes {}", p.ticker,
-                boughtMarket.getFloor_strike(), p.contracts, p.entryPrice, p.target, p.closeTime);
+        log.info("Strat7 — holding NO {} (strike ${}) x{} @ {} | take profit at {} | closes {}", p.slug,
+                boughtMarket.strike(), p.contracts, p.entryPrice, p.target, p.closeTime);
         if (!dryRun) {
             placeExit(p);
         }
@@ -206,76 +241,89 @@ public class ApplyStrat7 {
         return entry.multiply(multiplier).setScale(2, RoundingMode.UP).min(MAX_PRICE);
     }
 
-    // ─── Market selection ─────────────────────────────────────────────────────
-
-    /** Lowest strike whose YES can be bought at or below targetPrice. */
-    Optional<Market> firstYesAtTarget(List<Market> markets) {
-        return markets.stream()
-                .filter(m -> "greater".equals(m.getStrike_type()) && m.getFloor_strike() != null)
-                .filter(m -> atOrBelowTarget(m.getYes_ask_dollars()))
-                .min(Comparator.comparingDouble(Market::getFloor_strike));
+    private Instant listingDeadline() {
+        return PolymarketUsService.dailyClose(closeDate).minus(LISTED_BEFORE_CLOSE)
+                .plusMinutes(entryWindowMinutes).plus(LISTING_GRACE).toInstant();
     }
 
-    /** Ask exists (> 0) and is at most targetPrice. */
-    private boolean atOrBelowTarget(String askDollars) {
-        if (askDollars == null) {
-            return false;
-        }
-        BigDecimal ask = new BigDecimal(askDollars);
-        return ask.signum() > 0 && ask.compareTo(targetPrice) <= 0;
+    // ─── Market selection ─────────────────────────────────────────────────────
+
+    /** Highest strike whose NO can be bought at or below targetPrice (NO ask = 1 - YES bid). */
+    Optional<PmMarket> firstNoAtTarget(List<PmMarket> markets) {
+        return markets.stream()
+                .filter(m -> m.strike() != null)
+                .filter(m -> m.noAsk() != null && m.noAsk().signum() > 0 && m.noAsk().compareTo(targetPrice) <= 0)
+                .max(Comparator.comparingDouble(PmMarket::strike));
     }
 
     // ─── Entry ────────────────────────────────────────────────────────────────
 
     /**
-     * Immediate-or-cancel buy limited at targetPrice, so it never pays more even if the listed ask
-     * moved. Partial/zero fills retry on the next scan while the window is open. Every buy of the day
-     * goes to the first strike it filled on, so the position stays in one market.
+     * Immediate-or-cancel NO buy limited at targetPrice (YES price 1 - targetPrice), so it never pays more
+     * even if the quote moved. Partial/zero fills retry on the next scan while the window is open. Every buy
+     * of the day goes to the first strike it filled on, so the position stays in one market.
      */
-    private void buy(Market market) {
-        if (boughtMarket != null && !boughtMarket.getTicker().equals(market.getTicker())) {
+    private void buy(PmMarket market) {
+        if (boughtMarket != null && !boughtMarket.getSlug().equals(market.getSlug())) {
             // The first 1c strike moved; keep adding to the one we already hold.
-            log.debug("Strat7 — first YES at <= ${} is now {}, staying on {}", targetPrice,
-                    market.getTicker(), boughtMarket.getTicker());
+            log.debug("Strat7 — first NO at <= ${} is now {}, staying on {}", targetPrice,
+                    market.getSlug(), boughtMarket.getSlug());
             return;
         }
         int filled;
         BigDecimal price;
         BigDecimal fee;
+        String askSize = "?";
         if (dryRun) {
-            filled = Math.min(remainingToBuy, askSize(market));
-            price = new BigDecimal(market.getYes_ask_dollars());
+            PmBook.Level yesBid;
+            try {
+                yesBid = polymarket.getBook(market.getSlug()).bestBid(); // the NO ask, seen from the YES side
+            } catch (Exception e) {
+                log.debug("Strat7 — failed to load the book of {}: {}", market.getSlug(), e.getMessage());
+                return;
+            }
+            BigDecimal noAsk = yesBid == null || yesBid.getPx() == null ? null : BigDecimal.ONE.subtract(yesBid.getPx().decimal());
+            if (noAsk == null || noAsk.compareTo(targetPrice) > 0) {
+                return; // moved since the ladder was read
+            }
+            askSize = yesBid.getQty();
+            filled = Math.min(remainingToBuy, PmBook.wholeQty(yesBid));
+            price = noAsk;
             fee = BigDecimal.ZERO;
         } else {
-            CreateOrderV2Response response;
+            PmOrder order;
             try {
-                response = orderExecutor.submit(market.getTicker(), "yes", "buy", remainingToBuy, targetPrice,
-                        OrderExecutor.IMMEDIATE_OR_CANCEL);
+                String id = polymarket.createOrder(market.getSlug(), PolymarketUsService.BUY_NO,
+                        BigDecimal.ONE.subtract(targetPrice), remainingToBuy, PolymarketUsService.IMMEDIATE_OR_CANCEL, false);
+                order = polymarket.getOrder(id);
             } catch (Exception e) {
-                // Unknown whether it reached the exchange — don't risk buying twice.
-                log.error("Strat7 — BUY yes {} x{} @ {} failed, stopping for the day",
-                        market.getTicker(), remainingToBuy, targetPrice, e);
+                // Unknown whether (or how much) it filled — don't risk buying twice.
+                log.error("Strat7 — BUY NO {} x{} @ {} failed or unreadable, stopping for the day; check the position on Polymarket US",
+                        market.getSlug(), remainingToBuy, targetPrice, e);
                 finishBuying();
                 return;
             }
-            filled = filledCount(response);
-            BigDecimal avg = OrderExecutor.fillPrice("yes", response);
-            price = avg == null ? targetPrice : avg;
-            fee = TradeLedger.fee(response, filled);
+            filled = order == null ? 0 : order.filledWhole();
+            price = noPrice(order == null ? null : order.getAvgPx(), targetPrice);
+            fee = fees(order);
+            if (price.compareTo(targetPrice) > 0) {
+                log.warn("Strat7 — NO fill price {} is above the {} limit: check how Polymarket US reports avgPx ({})",
+                        price, targetPrice, order.getAvgPx().getValue());
+            }
         }
         if (filled <= 0) {
-            log.debug("Strat7 — BUY yes {} x{} @ {} got no fill, retrying next scan",
-                    market.getTicker(), remainingToBuy, targetPrice);
+            log.debug("Strat7 — BUY NO {} x{} @ {} got no fill, retrying next scan",
+                    market.getSlug(), remainingToBuy, targetPrice);
             return;
         }
         remainingToBuy -= filled;
         boughtMarket = market;
         boughtContracts += filled;
         boughtCost = boughtCost.add(price.multiply(BigDecimal.valueOf(filled)));
-        ledger.buy(NAME, market.getTicker(), "yes", filled, price, fee, dryRun ? "dry run" : "");
-        log.info("Strat7 — {}BUY YES {} (strike ${}) | filled {} @ {} | ask {} x{} | {} left to buy",
-                dryRun ? "DRY RUN " : "", market.getTicker(), market.getFloor_strike(), filled, price,
-                market.getYes_ask_dollars(), market.getYes_ask_size_fp(), remainingToBuy);
+        ledger.buy(NAME, market.getSlug(), SIDE, filled, price, fee, dryRun ? "dry run" : "");
+        log.info("Strat7 — {}BUY NO {} (strike ${}) | filled {} @ {} | NO ask {} x{} | {} left to buy",
+                dryRun ? "DRY RUN " : "", market.getSlug(), market.strike(), filled, price, market.noAsk(), askSize,
+                remainingToBuy);
         if (remainingToBuy <= 0) {
             finishBuying();
         }
@@ -306,57 +354,62 @@ public class ApplyStrat7 {
         }
     }
 
-    /** Post-only sell of everything left at the target; if the bid is already there, sell IOC at the target. */
+    /**
+     * Sells everything left at the target: immediate-or-cancel if the NO bid is already there, otherwise a
+     * post-only resting sell (YES price 1 - target).
+     */
     private void placeExit(Position p) {
+        BigDecimal noBid = currentNoBid(p);
+        if (noBid != null && noBid.compareTo(p.target) >= 0) {
+            takerExit(p);
+            return;
+        }
         try {
-            CreateOrderV2Response exit = orderExecutor.submitMaker(p.ticker, "yes", "sell", p.remaining, p.target);
-            p.exitOrderId = exit == null ? null : exit.getOrderId();
+            p.exitOrderId = polymarket.createOrder(p.slug, PolymarketUsService.SELL_NO, BigDecimal.ONE.subtract(p.target),
+                    p.remaining, PolymarketUsService.GOOD_TILL_CANCEL, true);
             p.exitSold = 0;
             p.exitFeesBooked = BigDecimal.ZERO;
-            log.info("Strat7 — take profit resting: sell YES {} x{} @ {} | order {}", p.ticker, p.remaining,
-                    p.target, p.exitOrderId);
+            log.info("Strat7 — take profit resting: sell NO {} x{} @ {} | order {}", p.slug, p.remaining, p.target,
+                    p.exitOrderId);
         } catch (Exception e) {
-            // e.g. post-only rejected because the bid already reached the target
-            log.info("Strat7 — maker exit not placed ({}), trying immediate-or-cancel at {}", e.getMessage(), p.target);
-            takerExit(p);
+            log.warn("Strat7 — take-profit sell not placed ({}), retrying in {}ms", e.getMessage(), exitPollMs);
         }
     }
 
     private void takerExit(Position p) {
-        CreateOrderV2Response response;
+        PmOrder order;
         try {
-            response = orderExecutor.submit(p.ticker, "yes", "sell", p.remaining, p.target,
-                    OrderExecutor.IMMEDIATE_OR_CANCEL);
+            String id = polymarket.createOrder(p.slug, PolymarketUsService.SELL_NO, BigDecimal.ONE.subtract(p.target),
+                    p.remaining, PolymarketUsService.IMMEDIATE_OR_CANCEL, false);
+            order = polymarket.getOrder(id);
         } catch (Exception e) {
-            log.warn("Strat7 — exit SELL YES {} x{} @ {} failed ({}), retrying in {}ms", p.ticker, p.remaining,
-                    p.target, e.getMessage(), exitPollMs);
+            log.warn("Strat7 — exit SELL NO {} x{} @ {} failed ({}), retrying in {}ms", p.slug, p.remaining, p.target,
+                    e.getMessage(), exitPollMs);
             return;
         }
-        int filled = filledCount(response);
+        int filled = order == null ? 0 : order.filledWhole();
         if (filled == 0) {
-            log.debug("Strat7 — exit SELL YES {} x{} @ {} got no fill, retrying in {}ms", p.ticker, p.remaining,
-                    p.target, exitPollMs);
+            log.debug("Strat7 — exit SELL NO {} x{} @ {} got no fill, retrying in {}ms", p.slug, p.remaining, p.target,
+                    exitPollMs);
             return;
         }
-        BigDecimal fill = OrderExecutor.fillPrice("yes", response);
-        close(p, fill == null ? p.target : fill, filled, "take profit, taker exit at target",
-                TradeLedger.fee(response, filled));
+        close(p, noPrice(order.getAvgPx(), p.target), filled, "take profit, taker exit at target", fees(order));
     }
 
-    /** Books exit fills not yet counted; clears the order once nothing is resting so it's re-placed. */
+    /** Books exit fills not yet counted; clears the order once it can't fill any more so it's re-placed. */
     private void syncExit(Position p) {
-        Order order;
+        PmOrder order;
         try {
-            order = kalshiService.getEventOrder(p.exitOrderId);
+            order = polymarket.getOrder(p.exitOrderId);
         } catch (Exception e) {
             log.debug("Strat7 — could not read exit order {}: {}", p.exitOrderId, e.getMessage());
-            return; // a just-placed order can 404 briefly; retry next poll
+            return; // retry next poll
         }
         if (order == null) {
             return;
         }
-        int filledTotal = (int) Math.round(Double.parseDouble(order.getFillCountFp()));
-        BigDecimal feesTotal = order.getMakerFeesDollars() == null ? BigDecimal.ZERO : new BigDecimal(order.getMakerFeesDollars());
+        int filledTotal = order.filledWhole();
+        BigDecimal feesTotal = fees(order);
         int newlySold = filledTotal - p.exitSold;
         if (newlySold > 0) {
             BigDecimal fee = feesTotal.subtract(p.exitFeesBooked);
@@ -364,42 +417,44 @@ public class ApplyStrat7 {
             p.exitFeesBooked = feesTotal;
             close(p, p.target, newlySold, "take profit, maker exit filled", fee);
         }
-        if (positions.contains(p) && !"resting".equals(order.getStatus())) {
-            log.info("Strat7 — exit order {} is {} with {} left", p.exitOrderId, order.getStatus(), p.remaining);
+        if (positions.contains(p) && order.isDone()) {
+            log.info("Strat7 — exit order {} is {} with {} left", p.exitOrderId, order.getState(), p.remaining);
             p.exitOrderId = null;
         }
     }
 
-    /** Dry run: the resting sell fills once the YES bid reaches the target. */
+    /** Dry run: the resting sell fills once the NO bid reaches the target. */
     private void simulateExit(Position p) {
-        Market market;
-        try {
-            market = kalshiService.getEventMarkets(p.eventTicker).stream()
-                    .filter(m -> p.ticker.equals(m.getTicker())).findFirst().orElse(null);
-        } catch (Exception e) {
-            log.debug("Strat7 — failed to load {}: {}", p.eventTicker, e.getMessage());
-            return;
-        }
-        if (market == null || market.getYes_bid_dollars() == null) {
-            return;
-        }
-        if (new BigDecimal(market.getYes_bid_dollars()).compareTo(p.target) >= 0) {
+        BigDecimal noBid = currentNoBid(p);
+        if (noBid != null && noBid.compareTo(p.target) >= 0) {
             close(p, p.target, p.remaining, "take profit, maker exit filled (simulated)", BigDecimal.ZERO);
+        }
+    }
+
+    /** 1 - best YES ask of the position's market, or null if unknown. */
+    private BigDecimal currentNoBid(Position p) {
+        try {
+            return polymarket.getEventMarkets(p.eventSlug).stream()
+                    .filter(m -> p.slug.equals(m.getSlug())).findFirst()
+                    .map(PmMarket::noBid).orElse(null);
+        } catch (Exception e) {
+            log.debug("Strat7 — failed to load {}: {}", p.eventSlug, e.getMessage());
+            return null;
         }
     }
 
     /** Books `contracts` sold at `price`; once nothing is left, the trade is done and we're out of the event. */
     private void close(Position p, BigDecimal price, int contracts, String why, BigDecimal fee) {
-        ledger.sell(NAME, p.ticker, "yes", contracts, price, p.entryPrice, fee, why);
+        ledger.sell(NAME, p.slug, SIDE, contracts, price, p.entryPrice, fee, why);
         BigDecimal pnl = price.subtract(p.entryPrice).multiply(BigDecimal.valueOf(contracts));
         p.realizedPnl = p.realizedPnl.add(pnl);
         p.remaining -= contracts;
-        log.info("Strat7 — {}SOLD YES {} x{} @ {} ({}) | entry {} | P&L ${} before fees{}", dryRun ? "DRY RUN " : "",
-                p.ticker, contracts, price, why, p.entryPrice, String.format("%+.2f", pnl),
+        log.info("Strat7 — {}SOLD NO {} x{} @ {} ({}) | entry {} | P&L ${} before fees{}", dryRun ? "DRY RUN " : "",
+                p.slug, contracts, price, why, p.entryPrice, String.format("%+.2f", pnl),
                 p.remaining > 0 ? " | " + p.remaining + " left" : "");
         if (p.remaining <= 0) {
             log.info("Strat7 — TRADE DONE {} | took profit, out of the event | total P&L ${} before fees",
-                    p.ticker, String.format("%+.2f", p.realizedPnl));
+                    p.slug, String.format("%+.2f", p.realizedPnl));
             positions.remove(p);
         }
     }
@@ -408,23 +463,25 @@ public class ApplyStrat7 {
     private void holdRestToSettlement(Position p) {
         positions.remove(p);
         log.info("Strat7 — {} closed, take profit {} not reached for {} of {} | holding them to settlement | realized P&L ${} before fees",
-                p.ticker, p.target, p.remaining, p.contracts, String.format("%+.2f", p.realizedPnl));
-        ledger.holdToSettlement(NAME, p.ticker, "yes", p.remaining, p.entryPrice, p.closeTime);
+                p.slug, p.target, p.remaining, p.contracts, String.format("%+.2f", p.realizedPnl));
+        ledger.holdToSettlement(NAME, p.slug, SIDE, p.remaining, p.entryPrice, p.closeTime);
     }
 
     // ─── Helpers ──────────────────────────────────────────────────────────────
 
-    private static int filledCount(CreateOrderV2Response response) {
-        return response == null || response.getFillCount() == null
-                ? 0 : (int) Math.floor(Double.parseDouble(response.getFillCount()));
+    /** NO price of a fill: avgPx is the YES (instrument) price, so NO = 1 - avgPx; `fallback` if unknown. */
+    static BigDecimal noPrice(PmAmount avgPx, BigDecimal fallback) {
+        BigDecimal yes = avgPx == null ? null : avgPx.decimal();
+        return yes == null || yes.signum() <= 0 ? fallback : BigDecimal.ONE.subtract(yes);
     }
 
-    private static int askSize(Market market) {
-        String size = market.getYes_ask_size_fp();
-        return size == null ? 0 : (int) Math.floor(Double.parseDouble(size));
+    private static BigDecimal fees(PmOrder order) {
+        BigDecimal fee = order == null || order.getCommissionNotionalTotalCollected() == null
+                ? null : order.getCommissionNotionalTotalCollected().decimal();
+        return fee == null ? BigDecimal.ZERO : fee;
     }
 
-    /** The whole daily budget goes to YES. */
+    /** The whole daily budget goes to NO. */
     private int contractsPerDay() {
         return maxSpendPerDay.divideToIntegralValue(targetPrice).intValue();
     }

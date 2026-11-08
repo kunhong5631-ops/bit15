@@ -3,6 +3,7 @@ package com.service;
 import com.model.kalshi.CreateOrderV2Response;
 import com.model.kalshi.Market;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -54,6 +55,8 @@ public class TradeLedger {
     long whatIfFirstCheckMs = 60_000;
 
     private final KalshiService kalshiService;
+    /** Settles Polymarket US positions (tickers starting with "cpc-"); null in tests that don't need it. */
+    private final PolymarketUsService polymarket;
     private final Path tradesFile;
     private final Path statsFile;
     private final String bot;
@@ -173,10 +176,17 @@ public class TradeLedger {
         }
     }
 
+    public TradeLedger(KalshiService kalshiService, String dir, String bot) {
+        this(kalshiService, null, dir, bot);
+    }
+
+    @Autowired
     public TradeLedger(KalshiService kalshiService,
+                       PolymarketUsService polymarket,
                        @Value("${ledger.dir:logs}") String dir,
                        @Value("${bot.name:bit15}") String bot) {
         this.kalshiService = kalshiService;
+        this.polymarket = polymarket;
         this.bot = bot;
         this.tradesFile = Path.of(dir, bot, bot + "-trades.csv");
         this.statsFile = Path.of(dir, bot, bot + "-stats.txt");
@@ -312,6 +322,15 @@ public class TradeLedger {
     }
 
     private String marketResult(String ticker) {
+        if (ticker.startsWith("cpc-")) {
+            // Polymarket US market slug, e.g. cpc-btc-above-day-2026-11-08-73500 (Strat7)
+            try {
+                return polymarket == null ? null : polymarket.settlementResult(ticker);
+            } catch (Exception e) {
+                log.warn("Ledger — could not read Polymarket US result of {}: {}", ticker, e.toString());
+                return null;
+            }
+        }
         // KXBTC15M-25OCT251430-30 belongs to event KXBTC15M-25OCT251430
         String eventTicker = ticker.substring(0, ticker.lastIndexOf('-'));
         try {
