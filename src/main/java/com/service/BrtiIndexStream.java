@@ -7,6 +7,8 @@ import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.event.ContextClosedEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.http.HttpHeaders;
 import org.springframework.stereotype.Service;
@@ -61,6 +63,7 @@ public class BrtiIndexStream {
     private volatile FinalMinute finalMinute;
     private final Sinks.Many<Tick> updates = Sinks.many().multicast().directBestEffort();
     private Disposable connection;
+    private volatile boolean stopping;
 
     public BrtiIndexStream(KalshiSigner kalshiSigner, ObjectMapper objectMapper) {
         this.kalshiSigner = kalshiSigner;
@@ -73,13 +76,24 @@ public class BrtiIndexStream {
                 .then(Mono.<Void>error(new IllegalStateException("Kalshi BRTI WebSocket closed by server")))
                 .retryWhen(Retry.backoff(Long.MAX_VALUE, Duration.ofSeconds(1))
                         .maxBackoff(Duration.ofSeconds(10))
+                        .filter(e -> !stopping) // a socket dropped by our own shutdown isn't worth reconnecting
                         .doBeforeRetry(s -> log.warn("BRTI stream reconnecting (attempt {}): {}",
                                 s.totalRetries() + 1, s.failure().getMessage())))
-                .subscribe();
+                .subscribe(null, e -> {
+                    if (!stopping) {
+                        log.error("BRTI stream stopped reconnecting", e);
+                    }
+                });
     }
 
+    /**
+     * Runs as soon as the app starts shutting down (ContextClosedEvent), before Spring closes the shared
+     * Reactor Netty resources: those drop this socket, and a still-running stream would reconnect mid-shutdown.
+     */
+    @EventListener(ContextClosedEvent.class)
     @PreDestroy
     public void stop() {
+        stopping = true;
         if (connection != null) {
             connection.dispose();
         }

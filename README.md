@@ -11,7 +11,7 @@ A Spring Boot bot that trades Kalshi's Bitcoin prediction markets: the **15-minu
 | `ApplyStrat3` (early scalp) | `fifteen-min` | 15-min | In the first minutes of a market, buys whichever side drops to `buyThreshold` or below, then takes profit with a target that shrinks every minute, and force-sells before close. Uses the live WebSocket order book. |
 | `ApplyStrat6` (favorite maker) | `fifteen-min` | 15-min | Between `entryStartSecondsLeft` and `entryStopSecondsLeft` (default 720s → 180s), finds the favorite (ask between `minPrice` and `maxPrice`, 70¢–92¢). If BRTI fair value beats our bid by `minEdge` after the maker fee (YES needs `yesExtraEdge` more), rests a post-only buy 1¢ above the best bid. Then rests a post-only sell at entry + `takeProfit`, stops out if fair value falls `stopLoss` below entry, and otherwise holds to settlement. Makers lose far less than takers on Kalshi, favorites are slightly underpriced, and YES is overbet. Dry run by default. |
 
-| `ApplyStrat7` (daily tail ticket) | `daily` | Daily (Polymarket US) | Trades on **Polymarket US**, not Kalshi. Within `entryWindowMinutes` of the new daily BTC ladder opening (listed 4pm ET for the next day's 5pm close, event `btc-above-day-YYYY-MM-DD`), buys NO on the highest strike whose NO costs at most `targetPrice` (1¢) with up to `maxSpendPerDay`. Then rests a post-only sell at `takeProfitMultiplier` x entry (10x: 1¢ → 10¢); when it fills it's out of the event, and anything unsold by the close settles. No daily ladder closes on a Friday, so it sits Thursdays out. Dry run by default; live needs `POLYMARKET_KEY_ID` / `POLYMARKET_SECRET_KEY`. |
+| `ApplyStrat7` (daily tail ticket) | `daily` | Daily | Within `entryWindowMinutes` of the new daily BTC ladder opening (listed 4pm ET for the next day's 5pm close), buys the first strike whose side costs at most `targetPrice` (1¢) with up to `maxSpendPerDay`: on **Kalshi** always (`KXBTCD-…17`, `kalshi.side`, YES by default), and also on **Polymarket US** when `polymarket.enabled=true` (`btc-above-day-…`, `polymarket.side`, NO by default). Then rests a post-only sell at `takeProfitMultiplier` x entry (10x: 1¢ → 10¢); when it fills it's out of the event, and anything unsold by the close settles. No new daily ladder closes on a Friday, so it sits Thursdays out. Dry run by default. |
 
 `ApplyStrat`, `ApplyStrat4`, `ApplyStrat5` and `ApplyStrat6` read the official BRTI from Kalshi's WebSocket (`BrtiIndexStream`). `ApplyStrat2` and `ApplyStrat3` only need Kalshi's order book.
 
@@ -157,7 +157,7 @@ Requires JDK 21.
 | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | `fifteen-min` | Runs `ApplyStrat` + `ApplyStrat3` on the 15-min markets                                                                                   |
 | `one-hour`    | Runs `ApplyStrat2` on the hourly markets                                                                                                  |
-| `daily`       | Runs `ApplyStrat7` on Polymarket US's daily (5pm ET) BTC ladder                                                                          |
+| `daily`       | Runs `ApplyStrat7` on the daily (5pm ET) BTC ladder: Kalshi, plus Polymarket US if enabled                                              |
 | `demo`        | Combine with the above. Points every Kalshi call at demo, uses the `KAL_DEMO_*` keys, turns `ApplyStrat` off, and logs order-book updates |
 
 ## Configuration
@@ -218,10 +218,14 @@ Example with `takeProfit=0.10`, `takeProfitDecayPerMinute=0.01`, `minTakeProfit=
 | Property                    | Meaning                                                                                          |
 | --------------------------- | ------------------------------------------------------------------------------------------------ |
 | `strat7.enabled`            | Turn the strategy on/off                                                                         |
-| `strat7.dryRun`             | `true` logs and books what it would buy (at the NO ask, up to its size) without placing orders  |
-| `strat7.targetPrice`        | Buy NO on the first strike below the price (highest strike) whose NO ask (1 - YES bid) is at or below this |
-| `strat7.maxSpendPerDay`     | Maximum dollars per daily ladder, all on NO (`contracts = maxSpendPerDay / targetPrice`)        |
-| `strat7.entryWindowMinutes` | Only buy within this many minutes after the daily ladder opens for trading (~4:02pm ET)        |
+| `strat7.dryRun`             | Kalshi leg: `true` logs and books what it would buy (at the ask, up to its size) without placing orders |
+| `strat7.kalshi.side`        | Side bought on Kalshi: `yes` = lowest strike whose YES ask ≤ `targetPrice`, `no` = highest strike whose NO ask ≤ `targetPrice` |
+| `strat7.polymarket.enabled` | `true` also trades Polymarket US's daily ladder as a separate leg (ledger name `Strat7PM`); `false` = Kalshi only |
+| `strat7.polymarket.side`    | Side bought on Polymarket US (`no` by default; NO ask = 1 - YES bid)                              |
+| `strat7.polymarket.dryRun`  | Dry run for the Polymarket US leg on its own; live needs `POLYMARKET_KEY_ID` / `POLYMARKET_SECRET_KEY` |
+| `strat7.targetPrice`        | Buy the first strike whose side's ask is at or below this (both venues)                         |
+| `strat7.maxSpendPerDay`     | Maximum dollars per daily ladder, per venue (`contracts = maxSpendPerDay / targetPrice`)         |
+| `strat7.entryWindowMinutes` | Only buy within this many minutes after the daily ladder opens (Kalshi 4:00pm, Polymarket US ~4:02pm ET) |
 | `strat7.takeProfitMultiplier` | Once buying ends, rest a post-only sell of everything at entry x this (`10`: 1¢ → 10¢, rounded up to a cent, max 99¢); unsold contracts settle. `0` = hold to settlement |
 | `strat7.exitPollMs`         | How often to check the take-profit sell                                                          |
 | `strat7.scanMs`             | How often to check the daily ladder                                                              |
@@ -238,7 +242,7 @@ src/main/java/com/
 │   ├── BtcPriceStream                         live BTC price (median of Coinbase/Kraken/Bitstamp WebSockets)
 │   ├── FifteenMinMarketTracker                tracks the open 15-min market + its order-book subscription
 │   ├── OrderExecutor                          places orders ("buy 10 NO @ 0.30" → Kalshi V2 format)
-│   └── FetchCrypto                            BTC price from Coinbase/Kraken/Bitstamp/CMC
+│   └── FetchCrypto                            BTC price from Coinbase/Kraken/Bitstamp
 ├── util/      KalshiSigner (RSA-PSS request signing), PriceUtils
 ├── config/    WebClient beans
 ├── controller/BtcPriceController             POST /api/btc-price

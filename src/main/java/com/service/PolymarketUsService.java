@@ -19,9 +19,6 @@ import reactor.core.publisher.Mono;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Duration;
-import java.time.LocalDate;
-import java.time.ZoneId;
-import java.time.ZonedDateTime;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -36,7 +33,6 @@ import java.util.Map;
 @Slf4j
 @Service
 public class PolymarketUsService {
-    public static final ZoneId ET = ZoneId.of("America/New_York");
     public static final String BUY_NO = "ORDER_INTENT_BUY_SHORT";
     public static final String SELL_NO = "ORDER_INTENT_SELL_SHORT";
     public static final String GOOD_TILL_CANCEL = "TIME_IN_FORCE_GOOD_TILL_CANCEL";
@@ -72,31 +68,6 @@ public class PolymarketUsService {
     /** True when an API key is configured, so orders can be placed. */
     public boolean canTrade() {
         return signer != null;
-    }
-
-    // ─── Daily BTC ladder ─────────────────────────────────────────────────────
-
-    /**
-     * Close date of the newest daily ladder ("BTC Price Today at 5PM ET", event btc-above-day-YYYY-MM-DD).
-     * Each daily ladder is listed at 4pm ET the day before and settles at 5pm ET. This is the first 5pm
-     * close more than 65 minutes away, so it moves to tomorrow's at 3:55pm, 5 minutes before the listing.
-     */
-    public static LocalDate dailyCloseDate(ZonedDateTime now) {
-        ZonedDateTime nowET = now.withZoneSameInstant(ET);
-        ZonedDateTime close = dailyClose(nowET.toLocalDate());
-        if (!close.isAfter(nowET.plusMinutes(65))) {
-            close = close.plusDays(1);
-        }
-        return close.toLocalDate();
-    }
-
-    /** 5pm ET on that date: when the daily ladder settles and trading stops. */
-    public static ZonedDateTime dailyClose(LocalDate closeDate) {
-        return closeDate.atTime(17, 0).atZone(ET);
-    }
-
-    public static String dailyEventSlug(LocalDate closeDate) {
-        return "btc-above-day-" + closeDate;
     }
 
     // ─── Public market data ───────────────────────────────────────────────────

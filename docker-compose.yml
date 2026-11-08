@@ -5,7 +5,7 @@
 #   prod-twap     bit15-twap (Strat4)                                  REAL MONEY
 #   prod-fade     bit15-fade (Strat5)                                  REAL MONEY
 #   prod-favorite bit15-favorite (Strat6)                              dry run until STRAT6_DRYRUN is "false"
-#   prod-daily    bit15-daily (Strat7 daily 1c NO, Polymarket US)      dry run until STRAT7_DRYRUN is "false"
+#   prod-daily    bit15-daily (Strat7 daily 1c, Kalshi [+ Polymarket US]) dry run until STRAT7_DRYRUN is "false"
 #   scraper-prod  brti-scraper-prod on its own
 #   demo-15min    bit15-demo, -yolo, -twap, -fade, -favorite            paper money
 #   demo-1hour    bit15-demo-1hour                                     paper money
@@ -165,8 +165,9 @@ services:
       STRAT6_DRYRUN: "false"
     restart: unless-stopped
 
-  # Strat7 daily tail ticket on Polymarket US (1c NO on the daily 5pm BTC ladder). DRY RUN: set STRAT7_DRYRUN
-  # "false" to trade real money; that needs POLYMARKET_KEY_ID and POLYMARKET_SECRET_KEY in .env.
+  # Strat7 daily tail ticket (1c on the daily 5pm BTC ladder). Always trades Kalshi (STRAT7_DRYRUN "false" = real
+  # money). STRAT7_POLYMARKET_ENABLED "true" also trades Polymarket US, dry run until STRAT7_POLYMARKET_DRYRUN is
+  # "false", which needs POLYMARKET_KEY_ID and POLYMARKET_SECRET_KEY in .env.
   bit15-daily:
     <<: *bit15
     profiles: ["prod-daily"]
@@ -177,7 +178,9 @@ services:
       <<: *prod-env
       BOT_NAME: bit15-daily
       SPRING_PROFILES_ACTIVE: daily
-      STRAT7_DRYRUN: "true"
+      STRAT7_DRYRUN: "false"
+      STRAT7_POLYMARKET_ENABLED: "false"
+      STRAT7_POLYMARKET_DRYRUN: "true"
       POLYMARKET_KEY_ID: ${POLYMARKET_KEY_ID:-}
       POLYMARKET_SECRET_KEY: ${POLYMARKET_SECRET_KEY:-}
     restart: unless-stopped
