@@ -11,16 +11,15 @@ import org.springframework.stereotype.Service;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.DayOfWeek;
-import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
-import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -31,9 +30,12 @@ import java.util.Optional;
  * window, position and ledger name (Strat7 / Strat7PM). Both ladders list at ~4pm ET the day before their
  * 5pm close and settle on the BRTI 60-second average.
  *
- * Entry: within entryWindowMinutes of a new daily ladder opening, buy the first strike whose side costs at
- * most targetPrice (e.g. 1c), spending at most maxSpendPerDay per venue: for YES the lowest such strike,
- * for NO the highest. Immediate-or-cancel limited at targetPrice, so it never pays more.
+ * Entry: at entryTime ET (00:00 = midnight before the 5pm close) for entryWindowMinutes, buy the first strike
+ * whose side costs at most targetPrice (e.g. 1c), spending at most maxSpendPerDay per venue: for YES the lowest
+ * such strike, for NO the highest. Immediate-or-cancel limited at targetPrice, so it never pays more.
+ * Not at the 4pm listing: on Kalshi most strikes carry an opening ask around 80c for ~20 minutes, so only the
+ * top strike shows 1c (Nov 8: bought $85,250 at 4:01pm, ~$9,700 above BTC). By midnight the ladder is priced
+ * and the first 1c YES is ~$2,000-2,500 above BTC (Nov 8 00:00: $78,250 with BTC ~$75,780).
  *
  * Exit: once buying ends, rest a post-only sell of everything at entry x takeProfitMultiplier and check it
  * every exitPollMs. When it fills, the trade is done and we're out of the event. If the bid is already at
@@ -54,16 +56,17 @@ import java.util.Optional;
 public class ApplyStrat7 {
     static final ZoneId ET = ZoneId.of("America/New_York");
     private static final BigDecimal MAX_PRICE = new BigDecimal("0.99");
-    /** Daily ladders are listed this long before their 5pm close (4pm ET the day before). */
-    private static final Duration LISTED_BEFORE_CLOSE = Duration.ofHours(25);
-    /** Stop looking for a ladder that still isn't listed this long after its entry window would have ended. */
-    private static final Duration LISTING_GRACE = Duration.ofMinutes(30);
+    /** Daily ladders are listed at 4pm ET the day before their 5pm close. */
+    private static final LocalTime LISTED_AT = LocalTime.of(16, 0);
+    /** dailyCloseDate moves to tomorrow's ladder at 3:55pm, so a window must end by then. */
+    private static final LocalTime SWITCH_AT = LocalTime.of(15, 55);
 
     private final TradeLedger ledger;
     private final List<Leg> legs = new ArrayList<>();
     // ─── Config ───────────────────────────────────────────────────────────────
     private final BigDecimal targetPrice;
     private final BigDecimal maxSpendPerDay;
+    private final LocalTime entryTime;
     private final long entryWindowMinutes;
     private final BigDecimal takeProfitMultiplier;
     private final long exitPollMs;
@@ -77,12 +80,19 @@ public class ApplyStrat7 {
                        @Value("${strat7.polymarket.dryRun:true}") boolean polymarketDryRun,
                        @Value("${strat7.targetPrice}") BigDecimal targetPrice,
                        @Value("${strat7.maxSpendPerDay}") BigDecimal maxSpendPerDay,
+                       @Value("${strat7.entryTime:00:00}") String entryTimeText,
                        @Value("${strat7.entryWindowMinutes}") long entryWindowMinutes,
                        @Value("${strat7.takeProfitMultiplier}") BigDecimal takeProfitMultiplier,
                        @Value("${strat7.exitPollMs}") long exitPollMs) {
         this.ledger = ledger;
         this.targetPrice = targetPrice;
         this.maxSpendPerDay = maxSpendPerDay;
+        LocalTime entryTime = LocalTime.parse(entryTimeText.trim()); // HH:mm, 24h clock, ET
+        if (entryTime.isBefore(LISTED_AT) && entryTime.plusMinutes(entryWindowMinutes).isAfter(SWITCH_AT)) {
+            throw new IllegalArgumentException("strat7.entryTime " + entryTime + " + " + entryWindowMinutes
+                    + " min must end by " + SWITCH_AT + " (or start from " + LISTED_AT + ", after the ladder is listed)");
+        }
+        this.entryTime = entryTime;
         this.entryWindowMinutes = entryWindowMinutes;
         this.takeProfitMultiplier = takeProfitMultiplier;
         this.exitPollMs = exitPollMs;
@@ -107,9 +117,9 @@ public class ApplyStrat7 {
                 throw new IllegalStateException("Strat7 " + leg.venue.name()
                         + " is live but has no API key: set POLYMARKET_KEY_ID and POLYMARKET_SECRET_KEY, or keep strat7.polymarket.dryRun=true");
             }
-            log.info("ApplyStrat7 (daily) [{}] {} | buy first {} at <= ${} | max ${} per day = {} contracts | first {} min after the daily ladder opens | {}",
+            log.info("ApplyStrat7 (daily) [{}] {} | buy first {} at <= ${} | max ${} per day = {} contracts | from {} ET for {} min | {}",
                     leg.venue.name(), leg.dryRun ? "DRY RUN" : "LIVE", leg.venue.side().toUpperCase(), targetPrice,
-                    maxSpendPerDay, contractsPerDay(), entryWindowMinutes,
+                    maxSpendPerDay, contractsPerDay(), entryTime, entryWindowMinutes,
                     takeProfitMultiplier.signum() > 0
                             ? "exit: maker sell at " + takeProfitMultiplier + "x entry, checked every " + exitPollMs + "ms, else hold to settlement"
                             : "exit: hold to settlement");
@@ -152,6 +162,15 @@ public class ApplyStrat7 {
         return closeDate.atTime(17, 0).atZone(ET);
     }
 
+    /**
+     * When buying starts for the ladder closing at 5pm on closeDate: entryTime ET on the close date (e.g. 00:00 =
+     * the midnight before the close), or the day before for times from 4pm, when the ladder is listed.
+     */
+    static ZonedDateTime entryStart(LocalDate closeDate, LocalTime entryTime) {
+        LocalDate day = entryTime.isBefore(LISTED_AT) ? closeDate : closeDate.minusDays(1);
+        return day.atTime(entryTime).atZone(ET);
+    }
+
     /** First strike whose side's ask is at most target: the lowest strike for YES, the highest for NO. */
     static Optional<DailyVenue.DailyStrike> firstAtTarget(List<DailyVenue.DailyStrike> ladder, String side,
                                                           BigDecimal target) {
@@ -181,7 +200,8 @@ public class ApplyStrat7 {
         // Today's buying
         String eventId;
         LocalDate closeDate;
-        OffsetDateTime eventOpenTime;
+        Instant windowStart;
+        Instant windowEnd;
         boolean buyingDone;
         int remainingToBuy;
         DailyVenue.DailyStrike bought;
@@ -213,8 +233,11 @@ public class ApplyStrat7 {
             if (buyingDone) {
                 return;
             }
-            // Once the open time is known, skip REST calls entirely outside the window
-            if (eventOpenTime != null && Instant.now().isAfter(windowEnd())) {
+            // The window is a clock time, so no REST calls at all outside it
+            if (Instant.now().isBefore(windowStart)) {
+                return;
+            }
+            if (Instant.now().isAfter(windowEnd)) {
                 finishBuying();
                 return;
             }
@@ -222,33 +245,11 @@ public class ApplyStrat7 {
             try {
                 ladder = venue.ladder(eventId);
             } catch (DailyVenue.NotListedException e) {
-                // Tomorrow's ladder is looked up from 3:55pm but only listed at ~4pm
-                if (Instant.now().isAfter(listingDeadline())) {
-                    log.info("{} — {} still not listed {} min after its entry window; nothing to buy today",
-                            tag, eventId, LISTING_GRACE.toMinutes());
-                    buyingDone = true;
-                } else {
-                    log.debug("{} — {} not listed yet", tag, eventId);
-                }
+                log.debug("{} — {} not listed, retrying until {}", tag, eventId, windowEnd);
                 return;
             } catch (Exception e) {
                 log.warn("{} — failed to load {}: {}", tag, eventId, e.getMessage());
                 return;
-            }
-            if (ladder.isEmpty()) {
-                return; // listed without strikes yet, retry next scan
-            }
-            if (eventOpenTime == null) {
-                // Polymarket US creates the event at 4:00pm and opens its strikes a few minutes later
-                eventOpenTime = ladder.stream().map(DailyVenue.DailyStrike::openTime).filter(Objects::nonNull)
-                        .min(Comparator.naturalOrder()).orElse(OffsetDateTime.now());
-                if (Instant.now().isAfter(windowEnd())) {
-                    // e.g. app started after the window
-                    log.info("{} — {} opened at {}, more than {} min ago; nothing to buy until the next daily ladder",
-                            tag, eventId, eventOpenTime, entryWindowMinutes);
-                    buyingDone = true;
-                    return;
-                }
             }
             firstAtTarget(ladder, side(), targetPrice).ifPresent(this::buy);
         }
@@ -259,7 +260,8 @@ public class ApplyStrat7 {
             }
             eventId = id;
             closeDate = close;
-            eventOpenTime = null;
+            windowStart = entryStart(close, entryTime).toInstant();
+            windowEnd = windowStart.plusSeconds(entryWindowMinutes * 60);
             remainingToBuy = contractsPerDay();
             buyingDone = remainingToBuy <= 0;
             bought = null;
@@ -271,8 +273,15 @@ public class ApplyStrat7 {
                 buyingDone = true;
                 return;
             }
-            log.info("{} — watching {} | buying up to {} {} at <= ${} within {} min of it opening",
-                    tag, id, remainingToBuy, SIDE(), targetPrice, entryWindowMinutes);
+            if (Instant.now().isAfter(windowEnd)) {
+                // e.g. app started after today's window
+                log.info("{} — {}: today's buying window ({} ET) has passed; nothing to buy until the next daily ladder",
+                        tag, id, entryTime);
+                buyingDone = true;
+                return;
+            }
+            log.info("{} — watching {} | buying up to {} {} at <= ${} from {} to {}", tag, id, remainingToBuy, SIDE(),
+                    targetPrice, windowStart.atZone(ET).toLocalDateTime(), windowEnd.atZone(ET).toLocalTime());
         }
 
         /** Entry window over (or budget spent): report what's left unbought and start the exit. */
@@ -301,15 +310,6 @@ public class ApplyStrat7 {
             if (!dryRun) {
                 placeExit(p);
             }
-        }
-
-        Instant listingDeadline() {
-            return dailyClose(closeDate).minus(LISTED_BEFORE_CLOSE)
-                    .plusMinutes(entryWindowMinutes).plus(LISTING_GRACE).toInstant();
-        }
-
-        Instant windowEnd() {
-            return eventOpenTime.toInstant().plusSeconds(entryWindowMinutes * 60);
         }
 
         // ─── Entry ────────────────────────────────────────────────────────────

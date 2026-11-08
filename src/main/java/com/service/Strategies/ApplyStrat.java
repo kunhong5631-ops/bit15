@@ -7,6 +7,7 @@ import jakarta.annotation.PreDestroy;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Profile;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -18,9 +19,13 @@ import reactor.core.scheduler.Schedulers;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Duration;
+import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 
 import static com.util.PriceUtils.payoutRatio;
 
@@ -50,12 +55,15 @@ public class ApplyStrat {
     /** Emitted every second so the time window is checked even when the book is quiet. */
     private static final String TIMER_TICK = "";
     private static final long CALIBRATION_SLACK_SECONDS = 10;
+    /** Stop waiting for Kalshi's result of a market this long after its close. */
+    private static final long RESULT_GIVE_UP_MS = 2 * 3_600_000L;
 
     private final OrderExecutor orderExecutor;
     private final KalshiOrderBookStream bookStream;
     private final FifteenMinMarketTracker marketTracker;
     private final BrtiIndexStream brti;
     private final TradeLedger ledger;
+    private final KalshiService kalshiService;
     // ─── Config ───────────────────────────────────────────────────────────────
     @Value("${strat.yoloTrendWindowSeconds}")
     private long yoloTrendWindowSeconds;
@@ -116,6 +124,15 @@ public class ApplyStrat {
      */
     private final Map<Long, String> calibrations = new LinkedHashMap<>();
     private boolean resultLogged;
+    /**
+     * Markets whose final minute came in short of 60 BRTI ticks (~30% on Nov 8), so the result couldn't be
+     * computed at the roll: their RESULT lines are written from Kalshi's settled result instead
+     * (logPendingResults, on the Spring scheduler thread so the REST call never delays strat1).
+     */
+    private final Queue<PendingResult> pendingResults = new ConcurrentLinkedQueue<>();
+
+    private record PendingResult(String ticker, long closeMs, List<String> calibrations, int ticks) {
+    }
     private Scheduler strategyThread;
     private Disposable signalSubscription;
 
@@ -189,6 +206,9 @@ public class ApplyStrat {
     private void onNewMarket(Market market) {
         if (currentMarket != null) {
             logResult(currentMarket); // the closed market's last tick can arrive just before the roll
+            if (!resultLogged && !calibrations.isEmpty()) {
+                queueKalshiResult(currentMarket);
+            }
         }
         if (positionSide != null && currentMarket != null) {
             holdToSettlement(currentMarket);
@@ -367,6 +387,55 @@ public class ApplyStrat {
         for (String calibration : calibrations.values()) {
             log.info("Yolo RESULT {} -> {} | final avg {} vs strike {} | {}", market.getTicker(), yes ? "YES" : "NO",
                     String.format("%.2f", fm.avg()), String.format("%.2f", strike), calibration);
+        }
+    }
+
+    /** The closed market's final minute was short of ticks: log its RESULT lines once Kalshi settles it. */
+    private void queueKalshiResult(Market market) {
+        long closeMs = market.getClose_time().toInstant().toEpochMilli();
+        BrtiIndexStream.FinalMinute fm = thisMarketsFinalMinute(closeMs);
+        int ticks = fm == null ? 0 : fm.count();
+        pendingResults.add(new PendingResult(market.getTicker(), closeMs, List.copyOf(calibrations.values()), ticks));
+        log.info("Yolo — {} final minute had {}/60 BRTI ticks; RESULT will come from Kalshi's settlement",
+                market.getTicker(), ticks);
+    }
+
+    /** Writes RESULT lines from Kalshi's settled result for markets queued by queueKalshiResult. */
+    @Scheduled(fixedDelay = 30_000, initialDelay = 30_000)
+    public void logPendingResults() {
+        long now = System.currentTimeMillis();
+        Map<String, List<Market>> eventMarkets = new HashMap<>(); // one lookup per event per pass
+        for (Iterator<PendingResult> it = pendingResults.iterator(); it.hasNext(); ) {
+            PendingResult p = it.next();
+            if (now < p.closeMs() + 30_000) {
+                continue; // Kalshi settles a few seconds to a minute after the close
+            }
+            String result = kalshiResult(p.ticker(), eventMarkets);
+            if ("yes".equals(result) || "no".equals(result)) {
+                it.remove();
+                for (String calibration : p.calibrations()) {
+                    log.info("Yolo RESULT {} -> {} | Kalshi result ({}/60 final-minute BRTI ticks received) | {}",
+                            p.ticker(), result.toUpperCase(), p.ticks(), calibration);
+                }
+            } else if (now > p.closeMs() + RESULT_GIVE_UP_MS) {
+                it.remove();
+                log.warn("Yolo — no Kalshi result for {} after {}h; its calibration has no RESULT line",
+                        p.ticker(), RESULT_GIVE_UP_MS / 3_600_000);
+            }
+        }
+    }
+
+    /** "yes" / "no" once Kalshi has settled the market, else null. */
+    private String kalshiResult(String ticker, Map<String, List<Market>> cache) {
+        // KXBTC15M-26NOV081115-15 belongs to event KXBTC15M-26NOV081115
+        String event = ticker.substring(0, ticker.lastIndexOf('-'));
+        try {
+            List<Market> markets = cache.computeIfAbsent(event, kalshiService::getEventMarkets);
+            return markets.stream().filter(m -> ticker.equals(m.getTicker()))
+                    .map(Market::getResult).findFirst().orElse(null);
+        } catch (Exception e) {
+            log.debug("Yolo — could not read the result of {}: {}", ticker, e.getMessage());
+            return null;
         }
     }
 

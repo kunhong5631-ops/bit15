@@ -63,6 +63,26 @@ class ApplyStrat7Test {
         assertEquals(new BigDecimal("0.0100"), first.ask());
     }
 
+    /**
+     * KXBTCD-26NOV0917 (Nov 8, from Kalshi's 1-minute candles): at 4:01pm every strike from $80,500 to $85,000
+     * still had its ~80c opening ask, so the only 1c strike was the top one and Strat7 bought it. By 4:22pm the
+     * real 1c asks were up from $81,500 (with stale ~40c asks below it). The lowest-1c rule picks the right
+     * strike once the ladder is priced, which is what entryDelayMinutes waits for.
+     */
+    @Test
+    void kalshiYesRightAfterTheOpenVsOnceThePricesAreIn() {
+        List<DailyVenue.DailyStrike> at401 = List.of(strike(80999.99, "0.80"), strike(81499.99, "0.80"),
+                strike(84999.99, "0.80"), strike(85249.99, "0.01"));
+        List<DailyVenue.DailyStrike> at425 = List.of(strike(80999.99, "0.40"), strike(81249.99, "0.41"),
+                strike(81499.99, "0.01"), strike(81749.99, "0.01"), strike(85249.99, "0.01"));
+        assertEquals("T85249.99", ApplyStrat7.firstAtTarget(at401, "yes", CENT).orElseThrow().marketId());
+        assertEquals("T81499.99", ApplyStrat7.firstAtTarget(at425, "yes", CENT).orElseThrow().marketId());
+    }
+
+    private static DailyVenue.DailyStrike strike(double strike, String ask) {
+        return new DailyVenue.DailyStrike("T" + strike, strike, new BigDecimal(ask), null, null, null, null);
+    }
+
     @Test
     void kalshiDailyTicker() {
         KalshiDailyVenue venue = new KalshiDailyVenue(null, null, "yes");
@@ -127,6 +147,27 @@ class ApplyStrat7Test {
     }
 
     @Test
+    void entryStartsAtTheClockTimeBeforeTheClose() {
+        LocalDate monday = LocalDate.of(2026, 11, 9);
+        // 00:00 = the midnight starting the close day, 17h before the 5pm close (ladder listed 4pm the day before)
+        assertEquals(ZonedDateTime.of(2026, 11, 9, 0, 0, 0, 0, ET),
+                ApplyStrat7.entryStart(monday, java.time.LocalTime.MIDNIGHT));
+        assertEquals(ZonedDateTime.of(2026, 11, 9, 9, 30, 0, 0, ET),
+                ApplyStrat7.entryStart(monday, java.time.LocalTime.of(9, 30)));
+        // From 16:00 it's the evening before, right after the listing
+        assertEquals(ZonedDateTime.of(2026, 11, 8, 20, 0, 0, 0, ET),
+                ApplyStrat7.entryStart(monday, java.time.LocalTime.of(20, 0)));
+        // At midnight the ladder to watch is the one closing that afternoon
+        assertEquals(monday, ApplyStrat7.dailyCloseDate(ZonedDateTime.of(2026, 11, 9, 0, 0, 0, 0, ET)));
+    }
+
+    @Test
+    void entryWindowMustEndBeforeTheSwitchToTomorrowsLadder() {
+        assertThrows(IllegalArgumentException.class, () -> new ApplyStrat7(null, null, null, null, true, "yes", false,
+                "no", true, CENT, new BigDecimal("2.00"), "15:52", 5, BigDecimal.TEN, 300_000));
+    }
+
+    @Test
     void polymarketLegOnlyWhenEnabled() {
         assertEquals(1, legs(false));
         assertEquals(2, legs(true));
@@ -134,7 +175,7 @@ class ApplyStrat7Test {
 
     private static int legs(boolean polymarketEnabled) {
         ApplyStrat7 strat = new ApplyStrat7(null, null, null, null, true, "yes", polymarketEnabled, "no", true,
-                CENT, new BigDecimal("2.00"), 5, BigDecimal.TEN, 300_000);
+                CENT, new BigDecimal("2.00"), "00:00", 5, BigDecimal.TEN, 300_000);
         assertEquals(200, strat.contractsPerDay());
         return ((List<?>) org.springframework.test.util.ReflectionTestUtils.getField(strat, "legs")).size();
     }

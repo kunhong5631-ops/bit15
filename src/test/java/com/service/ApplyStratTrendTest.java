@@ -35,6 +35,7 @@ class ApplyStratTrendTest {
     private FifteenMinMarketTracker tracker;
     private Market market;
     private ApplyStrat strat;
+    private KalshiService kalshi;
     private KalshiOrderBook book;
 
     private static BigDecimal d(String v) {
@@ -97,7 +98,8 @@ class ApplyStratTrendTest {
         ledger = mock(TradeLedger.class);
         tracker = mock(FifteenMinMarketTracker.class);
         KalshiOrderBookStream bookStream = mock(KalshiOrderBookStream.class);
-        strat = new ApplyStrat(orderExecutor, bookStream, tracker, brti, ledger);
+        kalshi = mock(KalshiService.class);
+        strat = new ApplyStrat(orderExecutor, bookStream, tracker, brti, ledger, kalshi);
 
         market = new Market();
         market.setTicker(TICKER);
@@ -245,6 +247,70 @@ class ApplyStratTrendTest {
         when(tracker.current()).thenReturn(next);
         ReflectionTestUtils.invokeMethod(strat, "logResult", closed);
         assertTrue((Boolean) ReflectionTestUtils.getField(strat, "resultLogged"));
+    }
+
+    /**
+     * Nov 8: 20 of 66 markets got fewer than 60 BRTI ticks in their final minute, so no RESULT line was ever
+     * written. Now the calibration is queued at the roll and written from Kalshi's settled result.
+     */
+    @Test
+    void shortFinalMinuteGetsItsResultFromKalshi() {
+        ReflectionTestUtils.setField(strat, "calibrationSecondsLeft", new long[]{30});
+        closesIn(30);
+        book = new KalshiOrderBook(TICKER);
+        book.setLevel("no", d("0.50"), d("100"));
+        book.setLevel("yes", d("0.48"), d("100"));
+        brtiMinute(STRIKE - 3, STRIKE + 3, 60);
+        finalMinute(STRIKE + 1, 30);
+        signal(); // logs the 30s calibration
+        assertEquals(1, ((Map<?, ?>) ReflectionTestUtils.getField(strat, "calibrations")).size());
+
+        closesIn(-60); // closed a minute ago, with only 57 of the 60 final-minute ticks received
+        long close = market.getClose_time().toInstant().toEpochMilli();
+        when(brti.finalMinute()).thenReturn(new BrtiIndexStream.FinalMinute(STRIKE + 2, 57, close));
+        Market next = new Market();
+        next.setTicker("KXBTC15M-NEXT");
+        next.setFloor_strike(STRIKE);
+        next.setClose_time(OffsetDateTime.now().plusMinutes(15));
+        when(tracker.current()).thenReturn(next);
+        signal(); // the roll: no 60-tick result, so it's queued
+        java.util.Queue<?> pending = (java.util.Queue<?>) ReflectionTestUtils.getField(strat, "pendingResults");
+        assertEquals(1, pending.size());
+
+        strat.logPendingResults(); // Kalshi hasn't settled it yet: stays queued
+        assertEquals(1, pending.size());
+
+        Market settled = new Market();
+        settled.setTicker(TICKER);
+        settled.setResult("yes");
+        when(kalshi.getEventMarkets("KXBTC15M")).thenReturn(List.of(settled));
+        strat.logPendingResults();
+        assertTrue(pending.isEmpty());
+        verify(kalshi, times(2)).getEventMarkets("KXBTC15M");
+    }
+
+    @Test
+    void fullFinalMinuteNeedsNoKalshiLookup() {
+        ReflectionTestUtils.setField(strat, "calibrationSecondsLeft", new long[]{30});
+        closesIn(30);
+        book = new KalshiOrderBook(TICKER);
+        book.setLevel("no", d("0.50"), d("100"));
+        book.setLevel("yes", d("0.48"), d("100"));
+        brtiMinute(STRIKE - 3, STRIKE + 3, 60);
+        finalMinute(STRIKE + 1, 30);
+        signal();
+        closesIn(-60);
+        long close = market.getClose_time().toInstant().toEpochMilli();
+        when(brti.finalMinute()).thenReturn(new BrtiIndexStream.FinalMinute(STRIKE + 2, 60, close));
+        Market next = new Market();
+        next.setTicker("KXBTC15M-NEXT");
+        next.setFloor_strike(STRIKE);
+        next.setClose_time(OffsetDateTime.now().plusMinutes(15));
+        when(tracker.current()).thenReturn(next);
+        signal();
+        assertTrue(((java.util.Queue<?>) ReflectionTestUtils.getField(strat, "pendingResults")).isEmpty());
+        strat.logPendingResults();
+        verifyNoInteractions(kalshi);
     }
 
     @Test
