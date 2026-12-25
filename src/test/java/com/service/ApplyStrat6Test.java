@@ -209,6 +209,193 @@ class ApplyStrat6Test {
     }
 
     @Test
+    void aCancelThatFailsWhileTheBuyIsStillRestingKeepsTrackingIt() {
+        noBook("0.80", "0.82");
+        when(orderExecutor.submitMaker(any(), any(), any(), anyInt(), any())).thenReturn(response(0, null, "buy-1"));
+        strat.evaluate();
+
+        spot(STRIKE); // edge gone
+        when(kalshiService.cancelOrder("buy-1", TICKER)).thenThrow(new RuntimeException("Cancel failed 4xx: not_found"));
+        when(kalshiService.getEventOrder("buy-1")).thenReturn(order("resting", 0, 6));
+        strat.evaluate();
+        strat.evaluate();
+        assertNotNull(field("entry"), "a buy that may still be resting must not be forgotten");
+        verify(orderExecutor, times(1)).submitMaker(any(), any(), eq("buy"), anyInt(), any()); // no second quote
+
+        doReturn(6.0).when(kalshiService).cancelOrder("buy-1", TICKER); // the retry goes through
+        when(kalshiService.getEventOrder("buy-1")).thenReturn(order("canceled", 0, 0));
+        ReflectionTestUtils.setField(field("entry"), "lastCancelMillis", 0L);
+        strat.evaluate();
+        assertNull(field("entry"));
+        assertNull(field("position"));
+    }
+
+    @Test
+    void aCancelThatFailsBecauseTheBuyFilledOpensThePosition() {
+        noBook("0.80", "0.82");
+        when(orderExecutor.submitMaker(any(), any(), eq("buy"), anyInt(), any())).thenReturn(response(0, null, "buy-1"));
+        when(orderExecutor.submitMaker(any(), any(), eq("sell"), anyInt(), any())).thenReturn(response(0, null, "exit-1"));
+        strat.evaluate();
+
+        spot(STRIKE); // edge gone, but the order already filled
+        when(kalshiService.cancelOrder("buy-1", TICKER)).thenThrow(new RuntimeException("Cancel failed 4xx: not_found"));
+        when(kalshiService.getEventOrder("buy-1")).thenReturn(order("executed", 6, 0));
+        strat.evaluate();
+
+        assertNull(field("entry"));
+        assertNotNull(field("position"), "the fill must be managed, not left unrecorded");
+        verify(orderExecutor).submitMaker(TICKER, "no", "sell", 6, d("0.85"));
+    }
+
+    @Test
+    void stopWaitsUntilTheMakerExitIsConfirmedCanceled() {
+        enterNoAt81();
+
+        spot(STRIKE + 200); // stop triggers
+        ReflectionTestUtils.setField(field("position"), "lastPollMillis", System.currentTimeMillis());
+        when(kalshiService.cancelOrder("exit-1", TICKER)).thenThrow(new RuntimeException("Cancel failed 4xx: not_found"));
+        when(kalshiService.getEventOrder("exit-1")).thenReturn(order("resting", 0, 6));
+        strat.evaluate();
+        verify(orderExecutor, never()).submit(any(), any(), eq("sell"), anyInt(), any(), any()); // could oversell
+
+        doReturn(6.0).when(kalshiService).cancelOrder("exit-1", TICKER);
+        when(kalshiService.getEventOrder("exit-1")).thenReturn(order("canceled", 0, 0));
+        when(orderExecutor.submit(eq(TICKER), eq("no"), eq("sell"), eq(6), any(), eq(OrderExecutor.IMMEDIATE_OR_CANCEL)))
+                .thenReturn(response(6, "0.2300", "sell-1"));
+        ReflectionTestUtils.setField(field("position"), "lastExitCancelMillis", 0L);
+        strat.evaluate();
+        verify(orderExecutor).submit(TICKER, "no", "sell", 6, d("0.77"), OrderExecutor.IMMEDIATE_OR_CANCEL);
+        assertNull(field("position"));
+    }
+
+    @Test
+    void priceStopSellsOnceTheBidFallsToTheStopPrice() {
+        ReflectionTestUtils.setField(strat, "stopPrice", 0.50);
+        enterNoAt81();
+
+        noBook("0.55", "0.57"); // falling, but above the stop price
+        ReflectionTestUtils.setField(field("position"), "lastPollMillis", System.currentTimeMillis());
+        strat.evaluate();
+        verify(kalshiService, never()).cancelOrder(any(), any());
+
+        noBook("0.50", "0.52"); // bid reached 0.50
+        when(kalshiService.getEventOrder("exit-1")).thenReturn(order("canceled", 0, 0));
+        when(orderExecutor.submit(eq(TICKER), eq("no"), eq("sell"), eq(6), any(), eq(OrderExecutor.IMMEDIATE_OR_CANCEL)))
+                .thenReturn(response(6, "0.5000", "sell-1")); // NO sold at 0.50
+        strat.evaluate();
+        verify(kalshiService).cancelOrder("exit-1", TICKER);
+        verify(orderExecutor).submit(TICKER, "no", "sell", 6, d("0.47"), OrderExecutor.IMMEDIATE_OR_CANCEL); // bid - 0.03
+        assertNull(field("position"));
+    }
+
+    @Test
+    void priceStopIgnoresTheFairValueStop() {
+        ReflectionTestUtils.setField(strat, "stopPrice", 0.50);
+        enterNoAt81();
+        spot(STRIKE + 200); // fair value collapses, but the bid (0.80 book) is far above 0.50
+        ReflectionTestUtils.setField(field("position"), "lastPollMillis", System.currentTimeMillis());
+        strat.evaluate();
+        verify(kalshiService, never()).cancelOrder(any(), any());
+        assertNotNull(field("position"));
+    }
+
+    private void rollTo(String nextTicker) {
+        Market next = new Market();
+        next.setTicker(nextTicker);
+        next.setFloor_strike(STRIKE);
+        next.setClose_time(OffsetDateTime.now().plusMinutes(8));
+        FifteenMinMarketTracker tracker = (FifteenMinMarketTracker) ReflectionTestUtils.getField(strat, "marketTracker");
+        KalshiOrderBookStream bookStream = (KalshiOrderBookStream) ReflectionTestUtils.getField(strat, "bookStream");
+        when(tracker.current()).thenReturn(next);
+        when(bookStream.getBook(nextTicker)).thenAnswer(inv -> book);
+    }
+
+    @Test
+    void sitsOutTheMarketAfterALosingTrade() {
+        ReflectionTestUtils.setField(strat, "skipMarketsAfterStop", 1);
+        enterNoAt81();
+        spot(STRIKE + 200); // stop
+        ReflectionTestUtils.setField(field("position"), "lastPollMillis", System.currentTimeMillis());
+        when(kalshiService.getEventOrder("exit-1")).thenReturn(order("canceled", 0, 0));
+        when(orderExecutor.submit(eq(TICKER), eq("no"), eq("sell"), eq(6), any(), eq(OrderExecutor.IMMEDIATE_OR_CANCEL)))
+                .thenReturn(response(6, "0.2300", "sell-1"));
+        strat.evaluate();
+        assertNull(field("position"));
+
+        spot(STRIKE - 300); // edge is back
+        noBook("0.80", "0.82");
+        rollTo("KXBTC15M-NEXT1");
+        strat.evaluate();
+        verify(orderExecutor, never()).submitMaker(eq("KXBTC15M-NEXT1"), any(), eq("buy"), anyInt(), any());
+
+        when(orderExecutor.submitMaker(eq("KXBTC15M-NEXT2"), any(), eq("buy"), anyInt(), any())).thenReturn(response(0, null, "buy-2"));
+        rollTo("KXBTC15M-NEXT2");
+        strat.evaluate();
+        verify(orderExecutor).submitMaker(eq("KXBTC15M-NEXT2"), eq("no"), eq("buy"), anyInt(), any());
+    }
+
+    private void kelly(double wallet, List<Double> results) {
+        TradeLedger ledger = (TradeLedger) ReflectionTestUtils.getField(strat, "ledger");
+        ReflectionTestUtils.setField(strat, "sizing", "kelly");
+        ReflectionTestUtils.setField(strat, "walletStart", wallet);
+        ReflectionTestUtils.setField(strat, "walletSince", "2026-11-03T22:45:00-05:00");
+        ReflectionTestUtils.setField(strat, "kellyFraction", 0.25);
+        ReflectionTestUtils.setField(strat, "kellyMinTrades", 30);
+        ReflectionTestUtils.setField(strat, "kellyLookbackTrades", 100);
+        ReflectionTestUtils.setField(strat, "maxWalletFractionPerTrade", 0.5);
+        ReflectionTestUtils.setField(strat, "dollarsPerTrade", 3.0);
+        when(ledger.netSince(any(), any())).thenReturn(BigDecimal.ZERO);
+        when(ledger.tradeResults(any(), any(), anyInt())).thenReturn(results);
+    }
+
+    private static List<Double> trades(int wins, double win, int losses, double loss) {
+        List<Double> r = new java.util.ArrayList<>();
+        for (int i = 0; i < wins; i++) r.add(win);
+        for (int i = 0; i < losses; i++) r.add(-loss);
+        return r;
+    }
+
+    @Test
+    void kellySizesFromTheMeasuredEdge() {
+        // p 0.8, W 0.11, L 0.32 -> f = 0.8 - 0.2 x 0.32/0.11 = 0.218; x0.25 x $25 / 0.32 = 4.26 -> 4 contracts
+        kelly(25, trades(80, 0.11, 20, 0.32));
+        assertEquals(4, strat.contractsFor(d("0.81")));
+    }
+
+    @Test
+    void kellyStopsTradingWhenTheEdgeIsGoneAndNoProbeIsSet() {
+        kelly(25, trades(70, 0.11, 30, 0.32)); // f = 0.7 - 0.3 x 2.9 < 0
+        assertEquals(0, strat.contractsFor(d("0.81")));
+    }
+
+    @Test
+    void kellyKeepsProbingWithMinimumSizeWhenTheEdgeIsGone() {
+        kelly(25, trades(70, 0.11, 30, 0.32));
+        ReflectionTestUtils.setField(strat, "kellyProbeContracts", 1);
+        assertEquals(1, strat.contractsFor(d("0.81")), "a frozen estimate could never recover");
+    }
+
+    @Test
+    void sizingIsLoggedOnlyWhenItChanges() {
+        kelly(25, trades(80, 0.11, 20, 0.32));
+        strat.contractsFor(d("0.81"));
+        Object first = field("lastSizingLog");
+        strat.contractsFor(d("0.81"));
+        assertSame(first, field("lastSizingLog"), "same decision: not logged again");
+    }
+
+    @Test
+    void kellyUsesTheFixedSizeUntilEnoughTradesAndCapsByTheWallet() {
+        kelly(25, trades(10, 0.11, 2, 0.32)); // 12 trades < 30
+        assertEquals(3, strat.contractsFor(d("0.81"))); // floor($3 / 0.81)
+        kelly(4, trades(10, 0.11, 2, 0.32));  // wallet $4: at most $2 in one trade
+        assertEquals(2, strat.contractsFor(d("0.81")));
+        kelly(25, trades(95, 0.11, 5, 0.32)); // big edge: f = 0.805 -> Kelly wants 15 contracts
+        ReflectionTestUtils.setField(strat, "maxWalletFractionPerTrade", 0.3); // cap: $7.50 / 0.81 = 9
+        assertEquals(9, strat.contractsFor(d("0.81")));
+    }
+
+    @Test
     void stopsOutWhenFairValueFalls() {
         enterNoAt81();
 

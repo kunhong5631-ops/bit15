@@ -23,7 +23,20 @@ public class FifteenMinMarketTracker {
     private final KalshiService kalshiService;
     private final KalshiOrderBookStream bookStream;
 
+    /**
+     * Kalshi sometimes lists no market at all for a stretch (e.g. Thursday 03:00-05:00 ET, when it
+     * returns not_found for every event in between). A new market can also be a second late at the roll,
+     * so keep the normal refresh rate for the first NOT_FOUND_BEFORE_BACKOFF misses, then warn once
+     * and only ask every NOT_FOUND_BACKOFF_MS until it's listed or the next event is due.
+     */
+    private static final int NOT_FOUND_BEFORE_BACKOFF = 5;
+    private static final long NOT_FOUND_BACKOFF_MS = 30_000;
+
     private volatile Market current;
+    /** The event ticker Kalshi last answered not_found for, how many times in a row, and when to ask again. */
+    private String missingEventTicker;
+    private int notFoundCount;
+    private long missingRetryAtMillis;
 
     /** The open market, or null until the first one has been loaded. */
     public Market current() {
@@ -42,12 +55,26 @@ public class FifteenMinMarketTracker {
         if (sameMarket && existing.getFloor_strike() != null) {
             return;
         }
+        if (eventTicker.equals(missingEventTicker) && System.currentTimeMillis() < missingRetryAtMillis) {
+            return;
+        }
         List<Market> markets;
         try {
             markets = kalshiService.getEventMarkets(eventTicker);
         } catch (Exception e) {
-            log.warn("Market tracker — failed to load {}: {}", eventTicker, e.toString()); // toString: a ReadTimeoutException has a null message
+            if (String.valueOf(e.getMessage()).contains("not_found")) {
+                onNotFound(eventTicker);
+            } else {
+                log.warn("Market tracker — failed to load {}: {}", eventTicker, e.toString()); // toString: a ReadTimeoutException has a null message
+            }
             return;
+        }
+        if (eventTicker.equals(missingEventTicker)) {
+            if (notFoundCount >= NOT_FOUND_BEFORE_BACKOFF) {
+                log.info("Market tracker — {} is listed now", eventTicker);
+            }
+            missingEventTicker = null;
+            notFoundCount = 0;
         }
         if (markets.isEmpty()) {
             return; // not listed yet, retry next tick
@@ -66,5 +93,22 @@ public class FifteenMinMarketTracker {
         bookStream.track(market.getTicker());
         log.info("Market tracker — now watching {} (closes {}, strike {})",
                 market.getTicker(), market.getClose_time(), market.getFloor_strike());
+    }
+
+    /** Counts a not_found for this event; past NOT_FOUND_BEFORE_BACKOFF in a row, warns once and backs off. */
+    private void onNotFound(String eventTicker) {
+        if (!eventTicker.equals(missingEventTicker)) {
+            missingEventTicker = eventTicker;
+            notFoundCount = 0;
+        }
+        notFoundCount++;
+        if (notFoundCount < NOT_FOUND_BEFORE_BACKOFF) {
+            return;
+        }
+        if (notFoundCount == NOT_FOUND_BEFORE_BACKOFF) {
+            log.warn("Market tracker — {} not listed on Kalshi (not_found) — checking every {}s until it is",
+                    eventTicker, NOT_FOUND_BACKOFF_MS / 1000);
+        }
+        missingRetryAtMillis = System.currentTimeMillis() + NOT_FOUND_BACKOFF_MS;
     }
 }

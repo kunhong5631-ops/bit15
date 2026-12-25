@@ -86,4 +86,19 @@ class OrderExecutorTest {
         r.setAverageFillPrice(null);
         assertNull(OrderExecutor.fillPrice("no", r));
     }
+
+    @Test
+    void aRejectionStaysARejectionAndNoAnswerCarriesTheClientOrderId() {
+        when(kalshiService.createOrder(any())).thenThrow(new OrderRejectedException("Order failed 4xx: insufficient_balance"));
+        assertThrows(OrderRejectedException.class, () -> submitted("yes", "buy", "0.30"));
+
+        reset(kalshiService);
+        when(kalshiService.createOrder(any())).thenThrow(new RuntimeException("ReadTimeout"));
+        OrderOutcomeUnknownException e = assertThrows(OrderOutcomeUnknownException.class,
+                () -> orderExecutor.submit("KXBTC15M-TEST", "yes", "buy", 10, new BigDecimal("0.30"), OrderExecutor.IMMEDIATE_OR_CANCEL));
+        ArgumentCaptor<CreateOrderV2Request> captor = ArgumentCaptor.forClass(CreateOrderV2Request.class);
+        verify(kalshiService).createOrder(captor.capture());
+        assertEquals(captor.getValue().getClientOrderId(), e.getClientOrderId());
+        assertEquals("ReadTimeout", e.getMessage());
+    }
 }

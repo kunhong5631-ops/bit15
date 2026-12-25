@@ -105,6 +105,10 @@ public class ApplyStrat6 {
     private double takeProfit;
     @Value("${strat6.stopLoss}")
     private double stopLoss;
+    @Value("${strat6.stopPrice}")
+    private double stopPrice;
+    @Value("${strat6.skipMarketsAfterStop}")
+    private int skipMarketsAfterStop;
     @Value("${strat6.stopSlippage}")
     private double stopSlippage;
     @Value("${strat6.exitBySecondsLeft}")
@@ -129,12 +133,32 @@ public class ApplyStrat6 {
     private double maxVolRatio;
     @Value("${strat6.dollarsPerTrade}")
     private double dollarsPerTrade;
+    /** "fixed" = dollarsPerTrade per trade; "kelly" = fractional Kelly on walletMoney (see contractsFor). */
+    @Value("${strat6.sizing}")
+    private String sizing;
+    @Value("${strat6.walletStart}")
+    private double walletStart;
+    @Value("${strat6.walletSince}")
+    private String walletSince;
+    @Value("${strat6.kellyFraction}")
+    private double kellyFraction;
+    @Value("${strat6.kellyMinTrades}")
+    private int kellyMinTrades;
+    @Value("${strat6.kellyLookbackTrades}")
+    private int kellyLookbackTrades;
+    @Value("${strat6.maxWalletFractionPerTrade}")
+    private double maxWalletFractionPerTrade;
+    @Value("${strat6.kellyProbeContracts}")
+    private int kellyProbeContracts;
+    private String lastSizingLog;
     // ─── State (guarded by "this") ────────────────────────────────────────────
     private Market market;
     private String ticker;
     private OffsetDateTime closeTime;
     /** A position was opened this market — no more entries. */
     private boolean doneThisMarket;
+    /** Markets still to sit out after a losing trade (a stop is followed by another one more often than not). */
+    private int marketsToSkip;
     private long cooldownUntilMillis;
     /** Resting maker buy, or null. */
     private Entry entry;
@@ -156,6 +180,10 @@ public class ApplyStrat6 {
         int filled;
         BigDecimal feesBooked = BigDecimal.ZERO;
         long lastPollMillis;
+        /** Why it's being canceled, once decided; kept until Kalshi confirms the order is done. */
+        String cancelWhy;
+        long lastCancelMillis;
+        boolean cancelUnconfirmedLogged;
 
         Entry(String ticker, String side, BigDecimal price, int count) {
             this.ticker = ticker;
@@ -182,6 +210,9 @@ public class ApplyStrat6 {
         long lastExitAttemptMillis;
         /** Taker exits are throttled so a failing stop can't flood the rate limit. */
         long nextTakerAttemptMillis;
+        /** Stop: the maker exit must be confirmed gone before selling the rest, or both could sell. */
+        long lastExitCancelMillis;
+        boolean exitCancelUnconfirmedLogged;
         int takerErrors;
         boolean holdLogged;
         double realizedPnl;
@@ -198,11 +229,16 @@ public class ApplyStrat6 {
     @PostConstruct
     public void start() {
         log.info("ApplyStrat6 (favorite maker) {} | favorite ask {}-{} | edge >= {} (+{} for YES) after {} maker fee | "
-                        + "entries {}s -> {}s before close | exit +{} as maker, stop at fair <= entry - {} | {} | ${}/trade",
+                        + "entries {}s -> {}s before close | exit +{} as maker, stop {} | {} | {} | wallet ${} since {}",
                 dryRun ? "DRY RUN — no orders" : "LIVE", minPrice, maxPrice, minEdge, yesExtraEdge, makerFeeRate,
-                entryStartSecondsLeft, entryStopSecondsLeft, takeProfit, stopLoss,
+                entryStartSecondsLeft, entryStopSecondsLeft, takeProfit,
+                stopPrice > 0 ? "when the bid falls to " + stopPrice : "at fair <= entry - " + stopLoss,
                 holdToSettlement ? "else hold to settlement" : "else sell " + exitBySecondsLeft + "s before close",
-                dollarsPerTrade);
+                "kelly".equalsIgnoreCase(sizing)
+                        ? String.format("sizing %.2f Kelly after %d trades (else $%s/trade), max %.0f%% of wallet per trade",
+                        kellyFraction, kellyMinTrades, dollarsPerTrade, 100 * maxWalletFractionPerTrade)
+                        : "$" + dollarsPerTrade + "/trade",
+                String.format("%.2f", walletMoney()), walletSince);
         strategyThread = Schedulers.newBoundedElastic(1, Integer.MAX_VALUE, "strat6");
         subscription = Flux.merge(
                         bookStream.updates(),
@@ -337,14 +373,16 @@ public class ApplyStrat6 {
         }
         String blocked = brtiBlockReason(side);
         if (blocked != null) {
-            if (!blocked.equals(lastBlockReason)) {
+            // Compare without the numbers, which change every tick: log once per kind of block
+            String kind = side + ": " + blocked.replaceAll("[0-9.]+", "#");
+            if (!kind.equals(lastBlockReason)) {
                 log.info("Strat6 — {} has edge {} but not quoting: {}", side.toUpperCase(), String.format("%.3f", edge), blocked);
             }
-            lastBlockReason = blocked;
+            lastBlockReason = kind;
             return false;
         }
         lastBlockReason = null;
-        int count = (int) Math.floor(dollarsPerTrade / price.doubleValue());
+        int count = contractsFor(price);
         if (count < 1) {
             return false;
         }
@@ -394,27 +432,37 @@ public class ApplyStrat6 {
             }
         } else if (pollDue(entry.lastPollMillis, entryMayHaveFilled(book))) {
             entry.lastPollMillis = System.currentTimeMillis();
-            resting = syncEntry();
+            String status = syncEntry();
+            resting = status == null || "resting".equals(status);
         }
         if (entry.filled >= entry.count || !resting) {
             finishEntry("filled " + entry.filled + "/" + entry.count);
             return;
         }
-        String cancelWhy = null;
-        double edge = edge(fairProb(entry.side, secondsLeft), entry.price);
-        if (secondsLeft < entryStopSecondsLeft) {
-            cancelWhy = "entry window over";
-        } else if (System.currentTimeMillis() - entry.placedAtMillis >= entryTimeoutSeconds * 1000) {
-            cancelWhy = "not filled in " + entryTimeoutSeconds + "s";
-        } else if (!(edge >= requiredEdge(entry.side) - cancelEdgeBuffer)) {
-            // The buffer keeps a small dip in fair value from cancelling and re-posting every few seconds
-            cancelWhy = "edge gone (" + String.format("%.3f", edge) + ")";
-        } else {
-            cancelWhy = brtiBlockReason(entry.side);
+        if (entry.cancelWhy == null) {
+            double edge = edge(fairProb(entry.side, secondsLeft), entry.price);
+            if (secondsLeft < entryStopSecondsLeft) {
+                entry.cancelWhy = "entry window over";
+            } else if (System.currentTimeMillis() - entry.placedAtMillis >= entryTimeoutSeconds * 1000) {
+                entry.cancelWhy = "not filled in " + entryTimeoutSeconds + "s";
+            } else if (!(edge >= requiredEdge(entry.side) - cancelEdgeBuffer)) {
+                // The buffer keeps a small dip in fair value from cancelling and re-posting every few seconds
+                entry.cancelWhy = "edge gone (" + String.format("%.3f", edge) + ")";
+            } else {
+                entry.cancelWhy = brtiBlockReason(entry.side);
+            }
         }
-        if (cancelWhy != null) {
-            cancelEntry();
-            finishEntry(cancelWhy);
+        if (entry.cancelWhy != null && System.currentTimeMillis() - entry.lastCancelMillis >= ORDER_POLL_MS) {
+            entry.lastCancelMillis = System.currentTimeMillis();
+            if (cancelEntry()) {
+                finishEntry(entry.cancelWhy);
+            } else if (!entry.cancelUnconfirmedLogged) {
+                // Never assume a failed cancel means canceled: the order may still be resting, or may have
+                // filled. Keep tracking it (no new quote meanwhile) and retry until Kalshi says which.
+                entry.cancelUnconfirmedLogged = true;
+                log.warn("Strat6 — maker buy {} x{} @ {} not confirmed canceled ({} filled so far) — still tracking it",
+                        entry.side, entry.count, entry.price, entry.filled);
+            }
         }
     }
 
@@ -441,11 +489,11 @@ public class ApplyStrat6 {
         return ask == null || ask.compareTo(position.target) > 0 || (bid != null && bid.compareTo(position.target) >= 0);
     }
 
-    /** Live: reads the resting buy and books new fills. Returns whether it's still resting. */
-    private boolean syncEntry() {
+    /** Live: reads the resting buy and books new fills. Returns its status ("resting", "canceled", "executed"), or null if unreadable. */
+    private String syncEntry() {
         Order order = readOrder(entry.orderId, entry.placedAtMillis);
         if (order == null) {
-            return true;
+            return null;
         }
         int filledTotal = (int) Math.round(Double.parseDouble(order.getFillCountFp()));
         BigDecimal feesTotal = order.getMakerFeesDollars() == null ? BigDecimal.ZERO : new BigDecimal(order.getMakerFeesDollars());
@@ -453,7 +501,7 @@ public class ApplyStrat6 {
             bookEntryFill(filledTotal - entry.filled, feesTotal.subtract(entry.feesBooked));
             entry.feesBooked = feesTotal;
         }
-        return "resting".equals(order.getStatus());
+        return order.getStatus();
     }
 
     private void bookEntryFill(int contracts, BigDecimal fee) {
@@ -463,17 +511,22 @@ public class ApplyStrat6 {
                 entry.side.toUpperCase(), entry.ticker, contracts, entry.price, entry.filled, entry.count);
     }
 
-    /** Live: cancels the resting buy, then counts any fills that raced the cancel. */
-    private void cancelEntry() {
+    /**
+     * Live: cancels the resting buy, then counts any fills that raced the cancel. Returns true only once
+     * Kalshi shows the order done (canceled or executed); a not_found cancel or an unreadable order is
+     * not proof of either, and has left orders resting (and later filling, unmanaged) before.
+     */
+    private boolean cancelEntry() {
         if (dryRun || entry.orderId == null) {
-            return;
+            return true;
         }
         try {
             kalshiService.cancelOrder(entry.orderId, entry.ticker);
         } catch (Exception e) {
             log.warn("Strat6 — cancel of maker buy {} failed: {}", entry.orderId, e.getMessage());
         }
-        syncEntry();
+        String status = syncEntry();
+        return status != null && !"resting".equals(status);
     }
 
     /** The buy is done (filled, canceled or gone): open the position from whatever filled. */
@@ -538,8 +591,15 @@ public class ApplyStrat6 {
         } else if (System.currentTimeMillis() - position.lastExitAttemptMillis >= 5_000) {
             placeMakerExit();
         }
-        // In the final minute the pre-final-minute fair value no longer applies; the stop only runs before it
-        if (secondsLeft > TwapSettlementModel.WINDOW_TICKS) {
+        if (stopPrice > 0) {
+            // Price stop: Kalshi has no stop orders (a resting sell below the bid fills at once), so watch the
+            // bid and sell when it reaches stopPrice. Runs into the final minute: it's the price, not the model
+            if (bid != null && bid.doubleValue() <= stopPrice) {
+                stopOut(bid, secondsLeft, "bid fell to " + bid);
+                return;
+            }
+        } else if (secondsLeft > TwapSettlementModel.WINDOW_TICKS) {
+            // In the final minute the pre-final-minute fair value no longer applies; the stop only runs before it
             double fair = fairProb(position.side, secondsLeft);
             if (fair <= position.entryPrice.doubleValue() - stopLoss) {
                 stopOut(bid, secondsLeft, "fair value fell to " + String.format("%.3f", fair));
@@ -569,13 +629,27 @@ public class ApplyStrat6 {
             return;
         }
         if (position.exitOrderId != null) {
+            long now = System.currentTimeMillis();
+            if (now - position.lastExitCancelMillis < ORDER_POLL_MS) {
+                return;
+            }
+            position.lastExitCancelMillis = now;
             try {
                 kalshiService.cancelOrder(position.exitOrderId, position.ticker);
             } catch (Exception e) {
                 log.warn("Strat6 — cancel of maker exit {} failed: {}", position.exitOrderId, e.getMessage());
             }
-            syncMakerExit(); // count fills that raced the cancel before selling the rest
+            String status = syncMakerExit(); // count fills that raced the cancel before selling the rest
             if (position == null) {
+                return;
+            }
+            if (status == null || "resting".equals(status)) {
+                // A sell that may still be live plus a taker sell of the same contracts could sell more than
+                // we hold; retry the cancel next tick instead
+                if (!position.exitCancelUnconfirmedLogged) {
+                    position.exitCancelUnconfirmedLogged = true;
+                    log.warn("Strat6 — maker exit {} not confirmed canceled — not selling until it is", position.exitOrderId);
+                }
                 return;
             }
             position.exitOrderId = null;
@@ -586,12 +660,12 @@ public class ApplyStrat6 {
 
     /**
      * Reads the maker exit and books fills not yet counted (fill_count is the running total).
-     * Clears exitOrderId once nothing is resting.
+     * Clears exitOrderId once nothing is resting. Returns its status, or null if unreadable.
      */
-    private void syncMakerExit() {
+    private String syncMakerExit() {
         Order order = readOrder(position.exitOrderId, position.exitPlacedMillis);
         if (order == null) {
-            return;
+            return null;
         }
         int filledTotal = (int) Math.round(Double.parseDouble(order.getFillCountFp()));
         BigDecimal feesTotal = order.getMakerFeesDollars() == null ? BigDecimal.ZERO : new BigDecimal(order.getMakerFeesDollars());
@@ -606,6 +680,7 @@ public class ApplyStrat6 {
         if (position != null && !stillResting) {
             position.exitOrderId = null;
         }
+        return order.getStatus();
     }
 
     private void takerExit(BigDecimal limit, String why) {
@@ -648,8 +723,13 @@ public class ApplyStrat6 {
                 position.side.toUpperCase(), position.ticker, contracts, price, why, position.entryPrice,
                 String.format("%+.2f", pnl), position.remaining > 0 ? " | " + position.remaining + " left" : "");
         if (position.remaining <= 0) {
-            log.info("Strat6 — TRADE DONE {} | total P&L ${} before fees", position.ticker,
-                    String.format("%+.2f", position.realizedPnl));
+            log.info("Strat6 — TRADE DONE {} | total P&L ${} before fees | wallet ${}", position.ticker,
+                    String.format("%+.2f", position.realizedPnl), String.format("%.2f", walletMoney()));
+            if (position.realizedPnl < 0 && skipMarketsAfterStop > 0) {
+                // The market after a stop stopped out 31% of the time vs 23-24% overall (Oct 27 - Nov 2)
+                marketsToSkip = skipMarketsAfterStop;
+                log.info("Strat6 — losing trade: sitting out the next {} market(s)", skipMarketsAfterStop);
+            }
             position = null;
         }
     }
@@ -675,11 +755,96 @@ public class ApplyStrat6 {
         return dryRun ? "Strat6 (dry run)" : "Strat6";
     }
 
+    // ─── Sizing ───────────────────────────────────────────────────────────────
+
+    /** walletStart plus this strategy's realized P&L net of fees since walletSince (rebuilt from the trades CSV). */
+    double walletMoney() {
+        BigDecimal net = walletSince == null ? null : ledger.netSince(strategyName(), OffsetDateTime.parse(walletSince));
+        return walletStart + (net == null ? 0 : net.doubleValue());
+    }
+
+    /** Kelly inputs from closed trades since walletSince: win rate, average win and loss per contract (net of fees). */
+    record KellyInputs(int trades, double winRate, double avgWin, double avgLoss) {
+        /** Fraction of the wallet to risk per trade: p - (1 - p) * L / W; negative = no edge. */
+        double fraction() {
+            return avgWin <= 0 || avgLoss <= 0 ? 0 : winRate - (1 - winRate) * avgLoss / avgWin;
+        }
+    }
+
+    KellyInputs kellyInputs() {
+        List<Double> results = ledger.tradeResults(strategyName(), OffsetDateTime.parse(walletSince), kellyLookbackTrades);
+        if (results == null) {
+            results = List.of();
+        }
+        double wins = 0, sumWin = 0, sumLoss = 0;
+        for (double r : results) {
+            if (r > 0) {
+                wins++;
+                sumWin += r;
+            } else {
+                sumLoss -= r;
+            }
+        }
+        int n = results.size();
+        double losses = n - wins;
+        return new KellyInputs(n, n == 0 ? 0 : wins / n, wins == 0 ? 0 : sumWin / wins, losses == 0 ? 0 : sumLoss / losses);
+    }
+
+    /**
+     * Contracts to quote at `price`. Fixed: dollarsPerTrade worth. Kelly: risk kellyFraction x Kelly of
+     * walletMoney, where one contract risks its average loss; at most maxWalletFractionPerTrade of the wallet in
+     * one trade; 0 (no trade) when the measured edge is gone. Until kellyMinTrades trades have closed since
+     * walletSince (under the current settings), falls back to the fixed size, capped by the wallet.
+     */
+    int contractsFor(BigDecimal price) {
+        int fixed = (int) Math.floor(dollarsPerTrade / price.doubleValue());
+        if (!"kelly".equalsIgnoreCase(sizing)) {
+            return fixed;
+        }
+        double wallet = walletMoney();
+        if (wallet <= 0) {
+            logSizing(String.format("Strat6 — wallet $%.2f is empty, not trading", wallet));
+            return 0;
+        }
+        int maxByWallet = (int) Math.floor(wallet * maxWalletFractionPerTrade / price.doubleValue());
+        KellyInputs k = kellyInputs();
+        if (k.trades() < kellyMinTrades || k.avgLoss() <= 0) {
+            logSizing(String.format("Strat6 — sizing: fixed $%s until %d trades since %s (%d so far) | wallet $%.2f",
+                    dollarsPerTrade, kellyMinTrades, walletSince, k.trades(), wallet));
+            return Math.min(fixed, maxByWallet);
+        }
+        double f = k.fraction();
+        int contracts;
+        if (f <= 0) {
+            // No measured edge. Stopping outright would freeze the estimate (no new trades, same lookback forever),
+            // so keep probing with a minimum size until the recent trades show an edge again
+            contracts = kellyProbeContracts;
+        } else {
+            contracts = (int) Math.floor(kellyFraction * f * wallet / k.avgLoss());
+        }
+        logSizing(String.format("Strat6 — sizing: Kelly %.3f | p %.3f W %.3f L %.3f over %d trades | x%s of wallet $%.2f -> x%d%s (cap x%d)",
+                f, k.winRate(), k.avgWin(), k.avgLoss(), k.trades(), kellyFraction, wallet, contracts,
+                f <= 0 ? " probe" : "", maxByWallet));
+        return Math.min(contracts, maxByWallet);
+    }
+
+    /** The sizing decision is made on every quote attempt (many times a second); log it only when it changes. */
+    private void logSizing(String message) {
+        if (!message.equals(lastSizingLog)) {
+            lastSizingLog = message;
+            log.info(message);
+        }
+    }
+
     private void onNewMarket(Market next) {
         if (entry != null) {
-            cancelEntry();
+            boolean confirmed = cancelEntry();
             Entry e = entry;
             entry = null;
+            if (!confirmed) {
+                log.warn("Strat6 — maker buy {} on {} never confirmed canceled ({} of {} filled as far as known) — check Kalshi for a position",
+                        e.orderId, e.ticker, e.filled, e.count);
+            }
             if (e.filled > 0) {
                 position = new Position(e.ticker, e.side, e.price, e.filled, e.price);
             }
@@ -701,5 +866,10 @@ public class ApplyStrat6 {
         closeTime = next.getClose_time();
         doneThisMarket = false;
         cooldownUntilMillis = 0;
+        if (marketsToSkip > 0) {
+            marketsToSkip--;
+            doneThisMarket = true;
+            log.info("Strat6 — skipping {} after a losing trade ({} more to skip)", ticker, marketsToSkip);
+        }
     }
 }

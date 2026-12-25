@@ -41,10 +41,19 @@ public class OrderExecutor {
      * @param action       "buy" | "sell"
      * @param priceDollars limit price for that outcome (e.g. 0.30 for a NO at 30c)
      * @param timeInForce  GOOD_TILL_CANCELED | IMMEDIATE_OR_CANCEL
+     * @throws OrderRejectedException       Kalshi refused the order
+     * @throws OrderOutcomeUnknownException no answer, so the order may have gone through
      */
     public CreateOrderV2Response submit(String ticker, String side, String action, int count,
                                         BigDecimal priceDollars, String timeInForce) {
-        return kalshiService.createOrder(toV2Order(ticker, side, action, count, priceDollars, timeInForce));
+        CreateOrderV2Request req = toV2Order(ticker, side, action, count, priceDollars, timeInForce);
+        try {
+            return kalshiService.createOrder(req);
+        } catch (OrderRejectedException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            throw new OrderOutcomeUnknownException(req.getClientOrderId(), e);
+        }
     }
 
     /**
