@@ -6,7 +6,7 @@ A Spring Boot bot that trades Kalshi's Bitcoin prediction markets: the **15-minu
 
 | Strategy                    | Profile       | Market | Idea                                                                                                                                                                                                                 |
 | --------------------------- | ------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ApplyStrat` (yolo)         | `fifteen-min` | 15-min | Between `yoloWindowStartSecondsLeft` and `yoloWindowEndSecondsLeft` before close (default 80s → 15s), if the official BRTI is within `yoloPriceRange` of the strike, one side pays more than `yoloMultiplier`x, and the last `yoloTrendWindowSeconds` of BRTI (T-60 → T-1) moved at least `yoloMinTrend` dollars toward that side, buy it immediately. Uses the live WebSocket order book and Kalshi's BRTI feed.                                                                        |
+| `ApplyStrat` (yolo)         | `fifteen-min` | 15-min | Between `yoloWindowStartSecondsLeft` and `yoloWindowEndSecondsLeft` before close (default 200s → 90s), if the official BRTI is within `yoloPriceRange` of the strike and one side pays more than `yoloMultiplier`x, buy it immediately and hold to settlement. Uses the live WebSocket order book and Kalshi's BRTI feed. |
 | `ApplyStrat2`               | `one-hour`    | Hourly | At the start of each hour, buys YES on the lowest strike priced at `targetPrice` (1¢) and NO on the highest strike priced at `targetPrice`, splitting `maxSpendPerHour` evenly between them, and holds both to settlement. |
 | `ApplyStrat3` (early scalp) | `fifteen-min` | 15-min | In the first minutes of a market, buys whichever side drops to `buyThreshold` or below, then takes profit with a target that shrinks every minute, and force-sells before close. Uses the live WebSocket order book. |
 | `ApplyStrat6` (favorite maker) | `fifteen-min` | 15-min | Between `entryStartSecondsLeft` and `entryStopSecondsLeft` (default 720s → 180s), finds the favorite (ask between `minPrice` and `maxPrice`, 70¢–92¢). If BRTI fair value beats our bid by `minEdge` after the maker fee (YES needs `yesExtraEdge` more), rests a post-only buy 1¢ above the best bid. Then rests a post-only sell at entry + `takeProfit`, stops out if fair value falls `stopLoss` below entry, and otherwise holds to settlement. Makers lose far less than takers on Kalshi, favorites are slightly underpriced, and YES is overbet. Dry run by default. |
@@ -56,20 +56,19 @@ Every container belongs to a Compose profile, so nothing starts unless you name 
 
 | Compose profile | Starts                                                         | Money |
 | --------------- | -------------------------------------------------------------- | ----- |
-| `prod-strat1`   | `bit15-15min` (Strat1 only)                                    | Real  |
+| `prod-strat1`   | `bit15-strat1` (Strat1 only) and `bit15-recorder`               | Dry run until `STRAT1_DRYRUN: "false"` (the recorder never trades) |
+| `recorder`      | `bit15-recorder` only: records every 15-min market, see [Market recordings](#market-recordings) | None  |
 | `prod-strat2`   | `bit15-1hour` (Strat2)                                         | Real  |
 | `prod-strat3`   | `bit15-strat3` (Strat3 only)                                   | Real  |
 | `prod-twap`     | `bit15-twap` (Strat4)                                          | Real  |
 | `prod-fade`     | `bit15-fade` (Strat5)                                          | Real  |
 | `prod-favorite` | `bit15-favorite` (Strat6)                                      | Dry run until `STRAT6_DRYRUN: "false"` |
-| `scraper-prod`  | `brti-scraper-prod` on its own                                 | —     |
 | `demo-15min`    | `bit15-demo`, `bit15-demo-yolo`, `bit15-demo-twap`, `bit15-demo-fade`, `bit15-demo-favorite` | Paper |
 | `demo-1hour`    | `bit15-demo-1hour`                                             | Paper |
-| `scraper-test`  | `brti-scraper` on its own                                      | —     |
 
 > Each prod container runs exactly one strategy, so the prod profiles can be combined freely. `bit15-twap` and `bit15-fade` have dry run turned off and place real orders.
 >
-> No strategy needs the BRTI scrapers any more: Strat1/4/5/6 read BRTI directly from Kalshi's WebSocket. The scrapers (headless Chromium, memory-heavy) only start with `scraper-prod` / `scraper-test`.
+> Strat1/4/5/6 read BRTI directly from Kalshi's WebSocket.
 
 #### Start
 
@@ -79,7 +78,7 @@ docker compose --profile demo-15min up -d --build                   # all 15-min
 docker compose --profile demo-1hour up -d --build
 docker compose --profile demo-15min up -d --build bit15-demo-twap   # just one container
 
-# Production (real money)
+# Production (real money, except prod-strat1 while STRAT1_DRYRUN is "true")
 docker compose --profile prod-strat1 --profile prod-strat2 up -d --build
 docker compose --profile prod-strat3 up -d --build
 docker compose --profile prod-twap up -d --build
@@ -117,7 +116,7 @@ ls logs/bit15-fade/archive/
 #### Redeploy one container
 
 ```bash
-docker compose --profile prod-strat1 up -d --build bit15-15min   # rebuilds only bit15-15min
+docker compose --profile prod-strat1 up -d --build bit15-strat1   # rebuilds only bit15-strat1
 ```
 
 #### Stop
@@ -134,7 +133,7 @@ Always pass `--profile` to `down`. Without it, Compose doesn't see the services 
 
 | Container      | Port | Container          | Port |
 | -------------- | ---- | ------------------ | ---- |
-| `bit15-15min`  | 8081 | `bit15-demo`       | 8083 |
+| `bit15-strat1`  | 8081 | `bit15-demo`       | 8083 |
 | `bit15-1hour`  | 8082 | `bit15-demo-1hour` | 8084 |
 | `bit15-twap`   | 8088 | `bit15-demo-yolo`  | 8085 |
 | `bit15-fade`   | 8089 | `bit15-demo-twap`  | 8086 |
@@ -185,16 +184,15 @@ Example with `takeProfit=0.10`, `takeProfitDecayPerMinute=0.01`, `minTakeProfit=
 | Property                                                     | Meaning                                                               |
 | ------------------------------------------------------------ | --------------------------------------------------------------------- |
 | `strat1.enabled`                                             | Turn the strategy on/off (default `true`)                             |
-| `strat.yoloWindowStartSecondsLeft`                          | Start buying once this many seconds remain until close (`80`)         |
-| `strat.yoloWindowEndSecondsLeft`                            | Stop buying once fewer than this many seconds remain (`15`)           |
-| `strat.yoloPriceRange`                                       | Only buy if BTC is within this many dollars of the baseline           |
-| `strat.yoloMultiplier`                                       | Only buy if the payout multiplier is above this                       |
-| `strat.yoloMinTrend` / `strat.yoloTrendWindowSeconds`        | Only buy if BRTI moved this many dollars toward the side over the window |
-| `strat.minEdge`                                              | Only buy if fair value (final-minute average model) - ask - taker fee is at least this |
-| `strat.takerFeeRate`                                         | Kalshi taker fee rate used in the edge (`0.07`)                       |
-| `strat.volWindowSeconds` / `minVolReturns` / `volMultiplier` | Volatility for fair value (one-second BRTI returns)                   |
-| `strat.yoloPriceToSpend`                                     | Dollars per yolo buy (immediate-or-cancel, held to settlement)        |
-| `strat.slippageCents`                                        | Added to the ask when sizing an order (in `application.properties`)   |
+| `strat1.dryRun`                                              | `true` = paper trading, no orders; `false` = real money. `docker-compose.yml` sets it with `STRAT1_DRYRUN`, now `"true"` for `bit15-strat1` |
+| `strat.yoloWindowStartSecondsLeft`                           | Start buying once this many seconds remain until close (`200`)        |
+| `strat.yoloWindowEndSecondsLeft`                             | Stop buying once fewer than this many seconds remain (`90`)           |
+| `strat.yoloPriceRange`                                       | Only buy if BRTI is within this many dollars of the strike (`40`)     |
+| `strat.yoloMultiplier`                                       | Only buy if the payout multiplier is above this (`15`)                |
+| `strat.minEdge`                                              | Only buy if fair value - ask - taker fee is at least this; negative = off (`-1`) |
+| `strat.yoloPriceToSpend`                                     | Most dollars per market (immediate-or-cancel, held to settlement)     |
+| `strat.maxChaseDollars`                                      | How far above the ask the order may pay (`0.01` = 1c)                 |
+| `strat.maxAttemptsPerMarket`                                 | Tries per market when an order gets no fill (`3`)                     |
 
 ### BTC price stream — `application.properties`
 
@@ -231,6 +229,59 @@ Example with `takeProfit=0.10`, `takeProfitDecayPerMinute=0.01`, `minTakeProfit=
 | `strat7.exitPollMs`         | How often to check the take-profit sell                                                          |
 | `strat7.scanMs`             | How often to check the daily ladder                                                              |
 | `polymarket.us.keyId` / `polymarket.us.secretKey` | API key from polymarket.us/developer (env `POLYMARKET_KEY_ID` / `POLYMARKET_SECRET_KEY`, in `application.properties`); only needed to trade live |
+
+## Market recordings
+
+`bit15-recorder` saves every 15-minute market, reversal or not, in `logs/bit15-recorder/`. It runs no strategy and is a separate container, so it can't affect trades. Restarts and rebuilds keep the files. **Open a copy in Excel, not the file itself**: Excel locks it (rows then wait in memory until you close it).
+
+**`markets.csv`** has one row per market, added about a minute after it closes. `source` is `live_brti` (recorded by the bot) or `past_binance` (past markets, filled in on 2026-12-24).
+
+| Column | Meaning |
+| ------ | ------- |
+| `close_utc`, `close_new_york` | When the market closed |
+| `strike`, `final_price`, `result` | Kalshi's strike, settlement price and winning side |
+
+The rest repeats for 180, 120 and 60 seconds left (`distance_180s`, `distance_120s`, ...) and holds only what was known at that moment. Blank = not known.
+
+| Column | Meaning |
+| ------ | ------- |
+| `btc` | Bitcoin price: BRTI (live) or Binance BTC/USDT (past) |
+| `distance` | Dollars above (+) or below (-) the strike. For past rows, measured against Binance's own average at the strike time, because Binance and BRTI differ by some dollars; so there it is not `btc - strike` |
+| `leader` | The side Bitcoin was on: `yes` at or above the strike, `no` below |
+| `reversed` | **1 = the leader at that moment lost**, 0 = it won |
+| `volatility` | Bitcoin's typical one-minute move in dollars (last 5, 15 and 60 minutes combined). Binance and BRTI may not jitter alike, so check that live and past values line up before mixing them. Live: blank for the first ~50 minutes after a restart |
+| `quietness` | ln(last 24 hours' volatility / recent volatility); above 0 = quieter than the day. Live: blank for the first ~20 hours after a restart |
+| `move_1m` | Dollars Bitcoin moved in the last minute |
+| `volume_1m` | BTC traded in the last minute: Coinbase (live) or Binance (past). Not comparable between the two |
+| `volume_ratio` | `volume_1m` over the last hour's average minute. Use this one across live and past rows |
+| `yes_bid`, `yes_ask`, `no_bid`, `no_ask` | Kalshi's best prices in dollars; the ask is what a buy costs |
+
+**`days/<day>.csv`** has one row per second for a New York day (times are UTC): BRTI, Kalshi's best prices and sizes, the running final-minute average and Coinbase's trades. It is about 11 MB while the day runs.
+
+### Midnight archive
+
+Each night at 12:00 AM New York time the recorder waits for the 11:45 PM market's result (usually a minute or two, at most 6 hours), then summarizes the day and replaces its file with `days/<day>.csv.gz`, about 2.3 MB a day or 0.9 GB a year. The original is deleted only after the compressed copy was read back and matches it. Days missed while the PC was off are archived at the next start. No data is thrown away; `pandas.read_csv` opens the `.gz` directly.
+
+**`daily.csv`** gets one row per day:
+
+| Column | Meaning |
+| ------ | ------- |
+| `markets`, `with_result` | Markets recorded, and how many have a result |
+| `reversal_rate_180s` / `_120s` / `_60s` | Share of markets where the side ahead at that moment lost |
+| `cheap_bets_...`, `cheap_wins_...`, `cheap_avg_ask_...` | Sides asking 10¢ or less at 180 / 120 seconds left, how many won, and their average price. Wins / bets above the average price (plus fees) = cheap sides paid off that day |
+| `btc_open`, `btc_high`, `btc_low`, `btc_close`, `volume` | Bitcoin over the day (BRTI), and BTC traded on Coinbase |
+| `seconds_recorded` | 86,400 = nothing missed |
+
+**`market_paths.csv`** gets one row per market. It describes the whole market, so use it to study what happened, **not as an input to an equation**: most of it isn't known when you would bet.
+
+| Column | Meaning |
+| ------ | ------- |
+| `crossings`, `last_cross_seconds_left` | How often Bitcoin crossed the strike, and when it last did |
+| `max_above`, `max_below` | Furthest it got above and below the strike, in dollars |
+| `yes_low_ask_5m`, `no_low_ask_5m` (and `..._seconds_left`) | The cheapest each side was offered in the last 5 minutes, and when |
+| `volume`, `seconds_recorded` | BTC traded on Coinbase during the market, and seconds recorded (900 = all) |
+
+`pending.json` holds markets waiting for Kalshi's result; leave it alone.
 
 ## Project layout
 

@@ -21,13 +21,13 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 /**
- * Strat1 (yolo): buy the high-multiplier side only when the last minute of BRTI reverses toward it
- * and fair value (final-minute average model) beats the ask.
+ * Strat1 (yolo): buy the high-multiplier side near the strike, when fair value (final-minute
+ * average model) beats the ask or the edge check is off.
  */
 class ApplyStratTrendTest {
     private static final String TICKER = "KXBTC15M-TEST";
     private static final double STRIKE = 100_000.0;
-    /** sigma = 100k * 1.5e-5 * 1.1 = $1.65/s, enough for a few-dollar reversal to be worth 4c. */
+    /** sigma = 100k * 1.5e-5 = $1.50/s, enough for a few-dollar reversal to be worth 4c. */
     private static final double SIGMA_LOG = 1.5e-5;
     private OrderExecutor orderExecutor;
     private BrtiIndexStream brti;
@@ -76,6 +76,12 @@ class ApplyStratTrendTest {
         when(brti.finalMinute()).thenReturn(new BrtiIndexStream.FinalMinute(avg, count, System.currentTimeMillis()));
     }
 
+    /** A signal once the one-second wait after a no-fill is over. */
+    private void signalAfterRetryDelay() {
+        ReflectionTestUtils.setField(strat, "nextAttemptMillis", 0L);
+        signal();
+    }
+
     private void signal() {
         ReflectionTestUtils.invokeMethod(strat, "onSignal", "");
     }
@@ -111,24 +117,15 @@ class ApplyStratTrendTest {
 
         ReflectionTestUtils.setField(strat, "yoloWindowStartSecondsLeft", 80L);
         ReflectionTestUtils.setField(strat, "yoloWindowEndSecondsLeft", 15L);
-        ReflectionTestUtils.setField(strat, "maxPriceAgeSeconds", 5L);
         ReflectionTestUtils.setField(strat, "yoloPriceRange", 20);
         ReflectionTestUtils.setField(strat, "yoloMultiplier", 20.0);
         ReflectionTestUtils.setField(strat, "yoloPriceToSpend", 3);
-        ReflectionTestUtils.setField(strat, "slippageCents", 0.02);
-        ReflectionTestUtils.setField(strat, "yoloTrendWindowSeconds", 60L);
-        ReflectionTestUtils.setField(strat, "yoloMinTrend", 5.0);
         ReflectionTestUtils.setField(strat, "minEdge", 0.01);
-        ReflectionTestUtils.setField(strat, "takerFeeRate", 0.07);
-        ReflectionTestUtils.setField(strat, "volWindowSeconds", 300L);
-        ReflectionTestUtils.setField(strat, "minVolReturns", 120);
-        ReflectionTestUtils.setField(strat, "volMultiplier", 1.1);
-        ReflectionTestUtils.setField(strat, "calibrationSecondsLeft", new long[0]);
         ReflectionTestUtils.setField(strat, "maxAttemptsPerMarket", 1); // retries tested on their own
     }
 
     @Test
-    void buysYesWhenTheLastMinuteRisesTowardIt() {
+    void buysYesWhenItIsTheLongshot() {
         yesIsTheLongshot();
         brtiMinute(STRIKE - 12, STRIKE - 4, 60); // still under the strike but rising $8
         signal();
@@ -136,7 +133,7 @@ class ApplyStratTrendTest {
     }
 
     @Test
-    void buysNoWhenTheLastMinuteFallsTowardIt() {
+    void buysNoWhenItIsTheLongshot() {
         noIsTheLongshot();
         brtiMinute(STRIKE + 15, STRIKE + 3, 60);
         signal();
@@ -153,33 +150,9 @@ class ApplyStratTrendTest {
     }
 
     @Test
-    void noBuyWhenTheTrendIsAwayFromTheLongshot() {
-        yesIsTheLongshot();
-        brtiMinute(STRIKE - 4, STRIKE - 12, 60); // falling: YES is getting less likely
-        signal();
-        verifyNoBuy();
-    }
-
-    @Test
-    void noBuyOnATrendSmallerThanTheMinimum() {
-        yesIsTheLongshot();
-        brtiMinute(STRIKE - 10, STRIKE - 7, 60); // +$3 < $5
-        signal();
-        verifyNoBuy();
-    }
-
-    @Test
     void noBuyWhenBrtiIsOutsideThePriceRange() {
         yesIsTheLongshot();
         brtiMinute(STRIKE - 40, STRIKE - 30, 60); // rising, but $30 from the strike > $20
-        signal();
-        verifyNoBuy();
-    }
-
-    @Test
-    void noBuyWithoutAFullMinuteOfHistory() {
-        yesIsTheLongshot();
-        brtiMinute(STRIKE - 12, STRIKE - 4, 20); // only 20s of ticks, e.g. just restarted
         signal();
         verifyNoBuy();
     }
@@ -224,7 +197,6 @@ class ApplyStratTrendTest {
 
     @Test
     void logsCalibrationEveryMarketThenTheResultAtTheRoll() {
-        ReflectionTestUtils.setField(strat, "calibrationSecondsLeft", new long[]{120, 30});
         closesIn(30);
         book = new KalshiOrderBook(TICKER);
         book.setLevel("no", d("0.50"), d("100"));
@@ -255,7 +227,6 @@ class ApplyStratTrendTest {
      */
     @Test
     void shortFinalMinuteGetsItsResultFromKalshi() {
-        ReflectionTestUtils.setField(strat, "calibrationSecondsLeft", new long[]{30});
         closesIn(30);
         book = new KalshiOrderBook(TICKER);
         book.setLevel("no", d("0.50"), d("100"));
@@ -291,7 +262,6 @@ class ApplyStratTrendTest {
 
     @Test
     void fullFinalMinuteNeedsNoKalshiLookup() {
-        ReflectionTestUtils.setField(strat, "calibrationSecondsLeft", new long[]{30});
         closesIn(30);
         book = new KalshiOrderBook(TICKER);
         book.setLevel("no", d("0.50"), d("100"));
@@ -322,18 +292,37 @@ class ApplyStratTrendTest {
         verify(orderExecutor, times(1)).submit(any(), any(), any(), anyInt(), any(), any());
     }
 
+    /** A quiet last five minutes in an otherwise lively hour must not rate a real reversal as impossible. */
     @Test
-    void noBuyInACalmMarketWhenAMinimumVolatilityIsSet() {
+    void volatilityBlendsFiveFifteenAndSixtyMinutes() {
         yesIsTheLongshot();
-        brtiMinute(STRIKE - 12, STRIKE - 4, 60);
-        ReflectionTestUtils.setField(strat, "minSigmaPerSecond", 5.0); // sigma here is $1.65/s
+        brtiMinute(STRIKE - 12, STRIKE - 12, 60);
+        when(brti.sigmaLogPerSecond(eq(300L), anyInt())).thenReturn(0.5e-5); // alone: $12 is 2.2 sigma away, fair ~1%
+        when(brti.sigmaLogPerSecond(eq(900L), anyInt())).thenReturn(2e-5);
+        when(brti.sigmaLogPerSecond(eq(3600L), anyInt())).thenReturn(2.7e-5); // blend 1.39e-5: fair ~6%
+        signal();
+        verify(orderExecutor).submit(eq(TICKER), eq("yes"), eq("buy"), anyInt(), any(), any());
+    }
+
+    @Test
+    void edgeCheckOffBuysWhateverTheModelSaysAtAskPlusChase() {
+        ReflectionTestUtils.setField(strat, "minEdge", -1.0);
+        ReflectionTestUtils.setField(strat, "yoloMultiplier", 15.0);
+        ReflectionTestUtils.setField(strat, "maxChaseDollars", 0.01);
+        yesIsTheLongshot();
+        brtiMinute(STRIKE - 12, STRIKE - 12, 60);
+        when(brti.sigmaLogPerSecond(anyLong(), anyInt())).thenReturn(1e-7);
+        signal();
+        // 4c ask + 1c chase = 5c, not the 6.6c a 15x multiplier allows; $3 / (0.05 + 0.01), rounded down, is 49 contracts
+        verify(orderExecutor).submit(TICKER, "yes", "buy", 49, d("0.050"), OrderExecutor.IMMEDIATE_OR_CANCEL);
+    }
+
+    @Test
+    void noBuyOnAStalePrice() {
+        yesIsTheLongshot();
+        when(brti.latest()).thenReturn(new BrtiIndexStream.Tick(System.currentTimeMillis() - 6_000, STRIKE - 4));
         signal();
         verifyNoBuy();
-
-        ReflectionTestUtils.setField(strat, "minSigmaPerSecond", 1.0);
-        ReflectionTestUtils.setField(strat, "bought", false);
-        signal();
-        verifyBuy("yes");
     }
 
     @Test
@@ -365,19 +354,28 @@ class ApplyStratTrendTest {
     }
 
     @Test
+    void edgeCheckOffLimitIsAskPlusChaseNotTheMultiplierCap() {
+        // minEdge -1 at 15x (cap 6.6c): a 1.2c ask is limited at 2.2c, not 6.6c, whatever the model says
+        assertEquals(d("0.022"), ApplyStrat.limitPrice(d("0.012"), 0.002, 15, -1, 0.07, 0.01));
+        // ...and never past the 15x cap: a 6.0c ask stops at 6.6c, not 7.0c
+        assertEquals(d("0.066"), ApplyStrat.limitPrice(d("0.060"), 0.002, 15, -1, 0.07, 0.01));
+        // no chase configured: exactly the ask
+        assertEquals(d("0.012"), ApplyStrat.limitPrice(d("0.012"), 0.002, 15, -1, 0.07, 0));
+    }
+
+    @Test
     void aNoFillIsRetriedAndOnlyTheLastFailureIsBookedAsMissed() {
         ReflectionTestUtils.setField(strat, "maxAttemptsPerMarket", 3);
-        ReflectionTestUtils.setField(strat, "retryDelayMs", 0L);
         yesIsTheLongshot();
         brtiMinute(STRIKE - 12, STRIKE - 4, 60);
         CreateOrderV2Response noFill = new CreateOrderV2Response();
         noFill.setFillCount("0.00");
         when(orderExecutor.submit(any(), any(), any(), anyInt(), any(), any())).thenReturn(noFill);
         signal();
-        signal();
+        signalAfterRetryDelay();
         verify(ledger, never()).missed(any(), any(), any(), anyInt(), any());
-        signal();
-        signal(); // no 4th attempt
+        signalAfterRetryDelay();
+        signalAfterRetryDelay(); // no 4th attempt
         verify(orderExecutor, times(3)).submit(any(), any(), any(), anyInt(), any(), any());
         verify(ledger, times(1)).missed(eq("Strat1"), eq(TICKER), eq("yes"), anyInt(), any());
     }
@@ -385,7 +383,6 @@ class ApplyStratTrendTest {
     @Test
     void aRetryThatFillsIsBookedAsABuy() {
         ReflectionTestUtils.setField(strat, "maxAttemptsPerMarket", 3);
-        ReflectionTestUtils.setField(strat, "retryDelayMs", 0L);
         yesIsTheLongshot();
         brtiMinute(STRIKE - 12, STRIKE - 4, 60);
         CreateOrderV2Response noFill = new CreateOrderV2Response();
@@ -395,10 +392,10 @@ class ApplyStratTrendTest {
         fill.setAverageFillPrice("0.0410");
         when(orderExecutor.submit(any(), any(), any(), anyInt(), any(), any())).thenReturn(noFill, fill);
         signal();
-        signal();
-        signal(); // already bought: no more orders
+        signalAfterRetryDelay();
+        signalAfterRetryDelay(); // already bought: no more orders
         verify(orderExecutor, times(2)).submit(any(), any(), any(), anyInt(), any(), any());
-        verify(ledger).buy(eq("Strat1"), eq(TICKER), eq("yes"), eq(20), any(), any(), eq("yolo"));
+        verify(ledger).buy(eq("Strat1"), eq(TICKER), eq("yes"), eq(d("20.00")), any(), any(), startsWith("yolo"));
         verify(ledger, never()).missed(any(), any(), any(), anyInt(), any());
     }
 
@@ -411,7 +408,7 @@ class ApplyStratTrendTest {
         when(orderExecutor.submit(any(), any(), any(), anyInt(), any(), any())).thenReturn(noFill);
         signal();
         verify(ledger).missed(eq("Strat1"), eq(TICKER), eq("yes"), anyInt(), any());
-        verify(ledger, never()).buy(any(), any(), any(), anyInt(), any(), any(), any());
+        verify(ledger, never()).buy(any(), any(), any(), any(BigDecimal.class), any(), any(), any());
     }
 
     @Test
@@ -437,7 +434,7 @@ class ApplyStratTrendTest {
         response.setAverageFeePaid("0.0026");
         when(orderExecutor.submit(eq(TICKER), eq("yes"), eq("buy"), anyInt(), any(), any())).thenReturn(response);
         signal();
-        verify(ledger).buy(eq("Strat1"), eq(TICKER), eq("yes"), eq(50), eq(d("0.0400")), any(), eq("yolo"));
+        verify(ledger).buy(eq("Strat1"), eq(TICKER), eq("yes"), eq(d("50.00")), eq(d("0.0400")), any(), startsWith("yolo"));
 
         OffsetDateTime closed = market.getClose_time();
         Market next = new Market();
@@ -447,6 +444,6 @@ class ApplyStratTrendTest {
         when(tracker.current()).thenReturn(next);
         signal();
 
-        verify(ledger).holdToSettlement("Strat1", TICKER, "yes", 50, d("0.0400"), closed);
+        verify(ledger).holdToSettlement("Strat1", TICKER, "yes", d("50.00"), d("0.0400"), closed);
     }
 }

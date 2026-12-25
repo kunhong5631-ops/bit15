@@ -9,7 +9,7 @@
     - win rate vs average ask vs average model fair, bucketed by ask and by model fair
     - a simulation of "buy if ask <= cap and fair - ask - fee >= minEdge" at $Stake per trade
 
-  The simulation ignores Strat1's trend and price-range filters (they aren't in the RESULT line) and
+  The simulation ignores Strat1's price-range filter (it isn't in the RESULT line) and
   uses the per-contract taker fee 0.07 * p * (1 - p) without Kalshi's per-order round-up.
 
 .EXAMPLE

@@ -53,4 +53,28 @@ class BrtiIndexStreamTest {
         assertEquals(0.0001, stream.sigmaLogPerSecond(300, 120), 1e-9);
         assertNull(stream.sigmaLogPerSecond(300, 500)); // not enough returns
     }
+
+    /** `seconds` one-second ticks of a random walk with this one-second volatility, continuing at `price`. */
+    private double walk(java.util.Random random, long fromSecond, int seconds, double sigma, double price) {
+        for (int i = 0; i < seconds; i++) {
+            price *= Math.exp(sigma * random.nextGaussian());
+            stream.record(new BrtiIndexStream.Tick((fromSecond + i) * 1000, price));
+        }
+        return price;
+    }
+
+    @Test
+    void quietnessComparesTheLastHourWithTheLastDay() {
+        java.util.Random random = new java.util.Random(1);
+        double price = walk(random, 1_700_000_000L, 23 * 3600, 4e-5, 50_000);
+        walk(random, 1_700_000_000L + 23 * 3600, 3600, 2e-5, price);
+        // the day is about twice as lively as the last hour: ln 2 = 0.69
+        assertEquals(0.67, stream.quietness(), 0.15);
+    }
+
+    @Test
+    void quietnessNeedsAboutADayOfPrices() {
+        walk(new java.util.Random(1), 1_700_000_000L, 12 * 3600, 4e-5, 50_000);
+        assertNull(stream.quietness());
+    }
 }

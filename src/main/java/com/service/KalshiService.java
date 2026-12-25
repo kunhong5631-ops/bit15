@@ -90,6 +90,25 @@ public class KalshiService {
                 .block();
     }
 
+    /** The order sent with this client order id, or null if Kalshi has none for that market. */
+    public Order findOrder(String marketTicker, String clientOrderId) {
+        GetOrdersResponse response = kalshiWebClient.get()
+                .uri(uriBuilder -> uriBuilder
+                        .path("/trade-api/v2/portfolio/orders")
+                        .queryParam("ticker", marketTicker)
+                        .queryParam("limit", 1000)
+                        .build())
+                .retrieve()
+                .bodyToMono(GetOrdersResponse.class)
+                .block();
+        if (response == null || response.getOrders() == null) {
+            throw new IllegalStateException("Kalshi returned no order list for " + marketTicker);
+        }
+        return response.getOrders().stream()
+                .filter(o -> clientOrderId.equals(o.getClientOrderId()))
+                .findFirst().orElse(null);
+    }
+
     /**
      * Cancels a resting order (V2, auto-routed to the market's shard by ticker).
      * Returns the number of contracts that were still resting and got canceled.
@@ -116,7 +135,7 @@ public class KalshiService {
                 .retrieve()
                 .onStatus(HttpStatusCode::is4xxClientError,
                         res -> res.bodyToMono(String.class)
-                                .map(body -> new RuntimeException("Order failed 4xx: " + body)))
+                                .map(body -> new OrderRejectedException("Order failed 4xx: " + body)))
                 .bodyToMono(CreateOrderV2Response.class)
                 .block();
     }

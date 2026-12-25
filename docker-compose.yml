@@ -1,15 +1,15 @@
 # Profiles (combine freely with multiple --profile flags):
-#   prod-strat1   bit15-15min (Strat1 only)                            REAL MONEY
+#   prod-strat1   bit15-strat1 (Strat1 only)                           dry run until STRAT1_DRYRUN is "false"
+#                 + bit15-recorder (records every 15-min market, never trades)
+#   recorder      bit15-recorder only                                  no trading
 #   prod-strat2   bit15-1hour (Strat2 hourly)                          REAL MONEY
 #   prod-strat3   bit15-strat3 (Strat3 only)                           REAL MONEY
 #   prod-twap     bit15-twap (Strat4)                                  REAL MONEY
 #   prod-fade     bit15-fade (Strat5)                                  REAL MONEY
 #   prod-favorite bit15-favorite (Strat6)                              dry run until STRAT6_DRYRUN is "false"
 #   prod-daily    bit15-daily (Strat7 daily 1c, Kalshi [+ Polymarket US]) dry run until STRAT7_DRYRUN is "false"
-#   scraper-prod  brti-scraper-prod on its own
 #   demo-15min    bit15-demo, -yolo, -twap, -fade, -favorite            paper money
 #   demo-1hour    bit15-demo-1hour                                     paper money
-#   scraper-test  brti-scraper on its own
 #
 # docker compose --profile demo-15min up -d --build
 # docker compose --profile prod-twap --profile prod-fade up -d --build
@@ -23,7 +23,7 @@
 # docker compose --profile demo-15min up -d --build bit15-demo-twap   # one container (pulls in nothing else)
 
 # Prod
-# docker compose --profile prod-strat1 up -d --build            # bit15-15min
+# docker compose --profile prod-strat1 up -d --build            # bit15-strat1 (dry run) + bit15-recorder
 # docker compose --profile prod-strat2 up -d --build            # bit15-1hour
 # docker compose --profile prod-strat3 up -d --build     # bit15-strat3
 # docker compose --profile prod-twap up -d --build       # bit15-twap
@@ -31,8 +31,7 @@
 # docker compose --profile prod-twap --profile prod-fade up -d --build   # both
 
 # Every strategy that needs BTC (Strat1/4/5/6) reads BRTI straight from Kalshi's WebSocket
-# (BrtiIndexStream). The scrapers (headless Chromium, memory-heavy) are no longer needed and only
-# start with their own profiles, scraper-prod / scraper-test.
+# (BrtiIndexStream).
 # Each prod container runs exactly one strategy, so any prod profiles can run together.
 
 x-bit15: &bit15
@@ -52,26 +51,10 @@ x-demo-env: &demo-env
   KAL_DEMO_API_KEY: ${KAL_DEMO_API_KEY}
   KAL_DEMO_PRIVATE_KEY_PATH1: /app/keys/kalshi-demo-private-key.pem
 
-x-scraper: &scraper
-  build:
-    context: C:/Users/kunho/Scraper/brti-scraper
-  init: true
-  stop_grace_period: 15s
-  restart: unless-stopped
-
 services:
   # ─── PRODUCTION (real money) ────────────────────────────────────────────────
 
-  # Pushes scraped BRTI to bit15-15min's BtcPriceHub. Unused since Strat1 reads BrtiIndexStream.
-  brti-scraper-prod:
-    <<: *scraper
-    profiles: ["scraper-prod"]
-    container_name: brti-scraper-prod
-    environment:
-      TZ: America/New_York
-      SPRING_WS_ENDPOINTS: "ws://bit15-15min:8080/ws/btc-price"
-
-  # Strat1 (yolo) only. Strat3 is on by default in fifteen-min, so it's turned off here (bit15-strat3 runs it).
+  # Strat1 (yolo) only. DRY RUN: paper trades, no orders; set STRAT1_DRYRUN "false" to trade real money. Strat3 is on by default in fifteen-min, so it's turned off here (bit15-strat3 runs it).
   bit15-strat1:
     <<: *bit15
     profiles: ["prod-strat1"]
@@ -82,8 +65,25 @@ services:
       <<: *prod-env
       BOT_NAME: bit15-strat1
       SPRING_PROFILES_ACTIVE: fifteen-min
-      STRAT1_ENABLED: "true"
+      STRAT1_DRYRUN: "true"
       STRAT3_ENABLED: "false"
+    restart: unless-stopped
+
+  # Records every 15-min market to ./logs/bit15-recorder/ (markets.csv, daily.csv, days/). Every strategy is off, so it places no
+  # orders; it is a separate container so a problem here can't slow down or stop bit15-strat1.
+  bit15-recorder:
+    <<: *bit15
+    profiles: ["prod-strat1", "recorder"]
+    container_name: bit15-recorder
+    mem_limit: 768m
+    environment:
+      <<: *prod-env
+      BOT_NAME: bit15-recorder
+      SPRING_PROFILES_ACTIVE: fifteen-min
+      RECORDER_ENABLED: "true"
+      STRAT1_ENABLED: "false"
+      STRAT3_ENABLED: "false"
+      JAVA_TOOL_OPTIONS: "-Xmx256m"
     restart: unless-stopped
 
   # Strat2 hourly.
@@ -186,15 +186,6 @@ services:
     restart: unless-stopped
 
   # ─── DEMO (Kalshi paper money) ──────────────────────────────────────────────
-
-  # Pushes scraped BRTI to bit15-demo-yolo's BtcPriceHub. Unused since Strat1 reads BrtiIndexStream.
-  brti-scraper:
-    <<: *scraper
-    profiles: ["scraper-test"]
-    container_name: brti-scraper
-    environment:
-      TZ: America/New_York
-      SPRING_WS_ENDPOINTS: "ws://bit15-demo-yolo:8080/ws/btc-price"
 
   # Strat3 only (the demo Spring profile turns Strat1 off).
   bit15-demo:

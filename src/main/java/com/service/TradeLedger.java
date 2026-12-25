@@ -70,7 +70,7 @@ public class TradeLedger {
     /** Early exits and missed orders waiting for their market's result, keyed by strategy|ticker|side|action. */
     private final Map<String, WhatIf> whatIfs = new TreeMap<>();
 
-    private record Pending(String strategy, String ticker, String side, int contracts, BigDecimal entryPrice,
+    private record Pending(String strategy, String ticker, String side, BigDecimal contracts, BigDecimal entryPrice,
                            long closeMs) {
     }
 
@@ -91,7 +91,7 @@ public class TradeLedger {
 
     static final class Stats {
         int buys;
-        int contractsBought;
+        BigDecimal contractsBought = BigDecimal.ZERO;
         BigDecimal boughtValue = BigDecimal.ZERO;
         BigDecimal soldValue = BigDecimal.ZERO;
         BigDecimal settledValue = BigDecimal.ZERO;
@@ -111,7 +111,7 @@ public class TradeLedger {
         int missedWouldWin;
         BigDecimal missedPnl = BigDecimal.ZERO;
 
-        void add(String action, int contracts, BigDecimal cash, BigDecimal fee, BigDecimal rowPnl, String note) {
+        void add(String action, BigDecimal contracts, BigDecimal cash, BigDecimal fee, BigDecimal rowPnl, String note) {
             if (action.equals(IF_HELD) || action.equals(MISSED)) {
                 addWhatIf(action, rowPnl == null ? BigDecimal.ZERO : rowPnl, note == null ? "" : note);
                 return;
@@ -120,7 +120,7 @@ public class TradeLedger {
             switch (action) {
                 case "buy" -> {
                     buys++;
-                    contractsBought += contracts;
+                    contractsBought = contractsBought.add(contracts);
                     boughtValue = boughtValue.add(cash.negate());
                 }
                 case "sell" -> soldValue = soldValue.add(cash);
@@ -159,9 +159,9 @@ public class TradeLedger {
 
         String format(String label) {
             int exits = wins + losses;
-            String line = String.format("  %-6s buys %4d | contracts %5d | bought $%9.2f | sold $%9.2f | settled $%9.2f | "
+            String line = String.format("  %-6s buys %4d | contracts %5s | bought $%9.2f | sold $%9.2f | settled $%9.2f | "
                             + "P&L $%+9.2f | fees $%7.2f | net $%+9.2f | wins %d/%d (%s)",
-                    label, buys, contractsBought, boughtValue, soldValue, settledValue, pnl, fees,
+                    label, buys, plain(contractsBought), boughtValue, soldValue, settledValue, pnl, fees,
                     pnl.subtract(fees), wins, exits, exits == 0 ? "-" : String.format("%.0f%%", 100.0 * wins / exits));
             if (heldTakeProfits + heldStops > 0) {
                 line += String.format("%n         if held: take-profits %d (%d would have lost) | stops %d (%d would have won)"
@@ -211,17 +211,22 @@ public class TradeLedger {
     // ─── Recording ────────────────────────────────────────────────────────────
 
     /** A buy fill: `contracts` of `side` at `price` each, paying `fee` in total. */
-    public synchronized void buy(String strategy, String ticker, String side, int contracts, BigDecimal price,
+    public void buy(String strategy, String ticker, String side, int contracts, BigDecimal price,
+                    BigDecimal fee, String note) {
+        buy(strategy, ticker, side, BigDecimal.valueOf(contracts), price, fee, note);
+    }
+
+    /** Kalshi fills down to 0.01 of a contract. */
+    public synchronized void buy(String strategy, String ticker, String side, BigDecimal contracts, BigDecimal price,
                                  BigDecimal fee, String note) {
-        write(strategy, ticker, side, "buy", contracts, price, price.multiply(BigDecimal.valueOf(contracts)).negate(),
-                fee, null, note);
+        write(strategy, ticker, side, "buy", contracts, price, price.multiply(contracts).negate(), fee, null, note);
     }
 
     /** A sell fill; P&L is against the position's average entry price. */
     public synchronized void sell(String strategy, String ticker, String side, int contracts, BigDecimal price,
                                   BigDecimal entryPrice, BigDecimal fee, String note) {
         BigDecimal n = BigDecimal.valueOf(contracts);
-        write(strategy, ticker, side, "sell", contracts, price, price.multiply(n), fee,
+        write(strategy, ticker, side, "sell", n, price, price.multiply(n), fee,
                 price.subtract(entryPrice).multiply(n), note);
         addWhatIf(IF_HELD, strategy, ticker, side, exitKind(note), contracts, price.multiply(n), System.currentTimeMillis());
     }
@@ -254,13 +259,18 @@ public class TradeLedger {
     }
 
     /** Contracts left to expire: booked at $1 or $0 once Kalshi publishes the result. */
-    public synchronized void holdToSettlement(String strategy, String ticker, String side, int contracts,
+    public void holdToSettlement(String strategy, String ticker, String side, int contracts,
+                                 BigDecimal entryPrice, OffsetDateTime closeTime) {
+        holdToSettlement(strategy, ticker, side, BigDecimal.valueOf(contracts), entryPrice, closeTime);
+    }
+
+    public synchronized void holdToSettlement(String strategy, String ticker, String side, BigDecimal contracts,
                                               BigDecimal entryPrice, OffsetDateTime closeTime) {
-        if (contracts <= 0) {
+        if (contracts.signum() <= 0) {
             return;
         }
         pending.add(new Pending(strategy, ticker, side, contracts, entryPrice, closeTime.toInstant().toEpochMilli()));
-        log.info("Ledger — {} x{} {} {} @ {} waiting for settlement", strategy, contracts, side, ticker, entryPrice);
+        log.info("Ledger — {} x{} {} {} @ {} waiting for settlement", strategy, plain(contracts), side, ticker, entryPrice);
     }
 
     @Scheduled(fixedDelay = 30_000, initialDelay = 30_000)
@@ -276,7 +286,7 @@ public class TradeLedger {
             if ("yes".equals(result) || "no".equals(result)) {
                 it.remove(); // before write(), so the stats it rewrites don't still count this as waiting
                 BigDecimal payout = result.equals(p.side()) ? BigDecimal.ONE : BigDecimal.ZERO;
-                BigDecimal n = BigDecimal.valueOf(p.contracts());
+                BigDecimal n = p.contracts();
                 write(p.strategy(), p.ticker(), p.side(), "settle", p.contracts(), payout, payout.multiply(n),
                         BigDecimal.ZERO, payout.subtract(p.entryPrice()).multiply(n), "result " + result);
             } else if (now > p.closeMs() + SETTLEMENT_GIVE_UP_MS) {
@@ -312,7 +322,7 @@ public class TradeLedger {
                 ? String.format("result %s | exit %s | held %s | holding instead: $%s", result, w.exit(),
                 won ? "WON" : "LOST", plain(pnl))
                 : String.format("result %s | no fill | held %s | if filled: $%s", result, won ? "WON" : "LOST", plain(pnl));
-        write(w.strategy(), w.ticker(), w.side(), w.action(), w.contracts(), payout, BigDecimal.ZERO, BigDecimal.ZERO,
+        write(w.strategy(), w.ticker(), w.side(), w.action(), BigDecimal.valueOf(w.contracts()), payout, BigDecimal.ZERO, BigDecimal.ZERO,
                 pnl, note);
     }
 
@@ -374,7 +384,7 @@ public class TradeLedger {
                 continue;
             }
             double[] t = byTicker.computeIfAbsent(c[2], k -> new double[3]);
-            int n = Integer.parseInt(c[5]);
+            double n = Double.parseDouble(c[5]);
             if (c[4].equals("buy")) {
                 t[0] += n;
             } else {
@@ -396,10 +406,10 @@ public class TradeLedger {
 
     // ─── Files ────────────────────────────────────────────────────────────────
 
-    private void write(String strategy, String ticker, String side, String action, int contracts, BigDecimal price,
+    private void write(String strategy, String ticker, String side, String action, BigDecimal contracts, BigDecimal price,
                        BigDecimal cash, BigDecimal fee, BigDecimal pnl, String note) {
         String time = ZonedDateTime.now(ET).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
-        String row = String.join(",", time, strategy, ticker, side, action, String.valueOf(contracts),
+        String row = String.join(",", time, strategy, ticker, side, action, plain(contracts),
                 plain(price), plain(cash), plain(fee), pnl == null ? "" : plain(pnl),
                 note == null ? "" : '"' + note.replace("\"", "'") + '"');
         try {
@@ -416,12 +426,12 @@ public class TradeLedger {
         apply(strategy, action, contracts, cash, fee, pnl, note, LocalDate.now(ET));
         Stats s = allTime.get(strategy);
         log.info("Ledger — {} {} {} x{} @ {}{} | {} all-time P&L ${} net of fees", strategy, action.toUpperCase(),
-                side, contracts, plain(price), pnl == null ? "" : " (P&L $" + plain(pnl) + ")", strategy,
+                side, plain(contracts), plain(price), pnl == null ? "" : " (P&L $" + plain(pnl) + ")", strategy,
                 String.format("%+.2f", s.pnl.subtract(s.fees)));
         writeStats();
     }
 
-    private void apply(String strategy, String action, int contracts, BigDecimal cash, BigDecimal fee,
+    private void apply(String strategy, String action, BigDecimal contracts, BigDecimal cash, BigDecimal fee,
                        BigDecimal pnl, String note, LocalDate date) {
         allTime.computeIfAbsent(strategy, k -> new Stats()).add(action, contracts, cash, fee, pnl, note);
         rollDay();
@@ -478,7 +488,7 @@ public class TradeLedger {
                 OffsetDateTime time = OffsetDateTime.parse(c[0]);
                 String action = c[4];
                 String note = c.length > 10 ? c[10].replaceAll("^\"|\"$", "") : "";
-                apply(c[1], action, Integer.parseInt(c[5]), new BigDecimal(c[7]), new BigDecimal(c[8]),
+                apply(c[1], action, new BigDecimal(c[5]), new BigDecimal(c[7]), new BigDecimal(c[8]),
                         c[9].isEmpty() ? null : new BigDecimal(c[9]), note, time.atZoneSameInstant(ET).toLocalDate());
                 // Re-arm what-ifs still waiting for a result when the container stopped
                 if (action.equals("sell") && time.toInstant().toEpochMilli() > cutoff) {
@@ -489,10 +499,48 @@ public class TradeLedger {
                     whatIfs.remove(WhatIf.key(action, c[1], c[2], c[3]));
                 }
             }
+            rearmOpenPositions();
             log.info("Ledger — loaded {} rows from {}{}", lines.size() - 1, tradesFile,
                     whatIfs.isEmpty() ? "" : " (" + whatIfs.size() + " what-if result(s) still to check)");
         } catch (Exception e) {
             log.error("Ledger — could not read {}, stats start from zero: {}", tradesFile, e.toString());
+        }
+    }
+
+    /**
+     * Strat1 holds every buy to settlement but only hands it to holdToSettlement at the market roll, so a
+     * restart before the result was booked would lose it: wait for the result of any buy with no settle row.
+     */
+    private void rearmOpenPositions() {
+        Map<String, Pending> open = new java.util.LinkedHashMap<>();
+        for (String[] c : rows) {
+            if (!c[1].equals("Strat1") && !c[1].startsWith("Strat1 ")) { // "Strat1 (dry run)" too
+                continue;
+            }
+            String key = c[1] + "|" + c[2] + "|" + c[3];
+            if (c[4].equals("buy")) {
+                // Wait at least until the close, and give Kalshi the usual 6h from now if that has passed
+                long closeMs = Math.max(System.currentTimeMillis() - 30_000, closeMs(c[2]));
+                open.put(key, new Pending(c[1], c[2], c[3], new BigDecimal(c[5]), new BigDecimal(c[6]), closeMs));
+            } else if (c[4].equals("settle")) {
+                open.remove(key);
+            }
+        }
+        for (Pending p : open.values()) {
+            pending.add(p);
+            log.info("Ledger — {} x{} {} {} @ {} was open at the restart, waiting for settlement",
+                    p.strategy(), plain(p.contracts()), p.side(), p.ticker(), p.entryPrice());
+        }
+    }
+
+    /** Close time in the ticker: KXBTC15M-26NOV140545-45 closes 2026-11-14 05:45 ET. 0 if it can't be read. */
+    private static long closeMs(String ticker) {
+        try {
+            DateTimeFormatter format = new java.time.format.DateTimeFormatterBuilder().parseCaseInsensitive()
+                    .appendPattern("yyMMMddHHmm").toFormatter(java.util.Locale.ENGLISH);
+            return java.time.LocalDateTime.parse(ticker.split("-")[1], format).atZone(ET).toInstant().toEpochMilli();
+        } catch (RuntimeException e) {
+            return 0;
         }
     }
 
@@ -502,9 +550,13 @@ public class TradeLedger {
 
     /** Total fee Kalshi charged for an order's fills (average_fee_paid is per contract), or 0. */
     public static BigDecimal fee(CreateOrderV2Response response, int filled) {
+        return fee(response, BigDecimal.valueOf(filled));
+    }
+
+    public static BigDecimal fee(CreateOrderV2Response response, BigDecimal filled) {
         if (response == null || response.getAverageFeePaid() == null) {
             return BigDecimal.ZERO;
         }
-        return new BigDecimal(response.getAverageFeePaid()).multiply(BigDecimal.valueOf(filled));
+        return new BigDecimal(response.getAverageFeePaid()).multiply(filled);
     }
 }

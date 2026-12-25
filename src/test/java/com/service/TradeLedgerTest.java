@@ -55,7 +55,7 @@ class TradeLedgerTest {
 
         TradeLedger reloaded = new TradeLedger(mock(KalshiService.class), dir.toString(), "bot");
         TradeLedger.Stats r = stats(reloaded, "Strat3");
-        assertEquals(10, r.contractsBought);
+        assertEquals(BigDecimal.valueOf(10), r.contractsBought);
         assertEquals(0, d("1").compareTo(r.pnl));
         assertEquals(0, d("0.32").compareTo(r.fees));
     }
@@ -69,7 +69,7 @@ class TradeLedgerTest {
 
         assertFalse(Files.exists(dir.resolve("bot-trades.csv")));
         assertTrue(Files.exists(dir.resolve("bot").resolve("bot-trades.csv")));
-        assertEquals(3, stats(ledger, "Strat3").contractsBought);
+        assertEquals(BigDecimal.valueOf(3), stats(ledger, "Strat3").contractsBought);
     }
 
     private static Market market(String result) {
